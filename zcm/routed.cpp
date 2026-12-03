@@ -29,6 +29,10 @@
 namespace {
 
 #ifdef __linux__
+// Temporarily applies start()'s CPU affinity only when the caller is NOT already
+// a subset of start()'s mask. This preserves ScopedThreadAffinity around start()
+// (e.g. --zcm-cpus, FLIGHTDECK_ZCM_CPUS) without widening processes that narrow
+// their own affinity later (e.g. pin_harness_threads, pin_model_runner).
 class ScopedStartAffinity {
     cpu_set_t saved_{};
     bool restored_ = false;
@@ -36,78 +40,65 @@ class ScopedStartAffinity {
   public:
     ScopedStartAffinity(bool has_target, const cpu_set_t& target)
     {
-        if (!has_target) return;
-        if (pthread_getaffinity_np(pthread_self(), sizeof(saved_), &saved_) != 0) return;
-        bool caller_is_subset = true;
+        if (!has_target || pthread_getaffinity_np(pthread_self(), sizeof(saved_), &saved_) != 0) {
+            return;
+        }
+        bool is_subset = true;
         for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
             if (CPU_ISSET(cpu, &saved_) && !CPU_ISSET(cpu, &target)) {
-                caller_is_subset = false;
+                is_subset = false;
                 break;
             }
         }
-        if (caller_is_subset) return;
-        if (pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0) {
+        if (!is_subset && pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0) {
             restored_ = true;
         }
     }
 
     ~ScopedStartAffinity()
     {
-        if (restored_) {
-            pthread_setaffinity_np(pthread_self(), sizeof(saved_), &saved_);
-        }
+        if (restored_) pthread_setaffinity_np(pthread_self(), sizeof(saved_), &saved_);
     }
 };
 #endif
 
 static std::string trim(const std::string& s)
 {
-    size_t start = 0;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(start, end - start);
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
 }
 
 static bool parseU64(const std::string& s, uint64_t* out)
 {
     if (s.empty()) return false;
-    uint64_t val = 0;
-    for (size_t i = 0; i < s.size(); ++i) {
-        char c = s[i];
+    uint64_t v = 0;
+    for (char c : s) {
         if (c < '0' || c > '9') return false;
-        uint64_t next = val * 10 + static_cast<uint64_t>(c - '0');
-        if (next < val) return false;
-        val = next;
+        uint64_t next = v * 10 + static_cast<uint64_t>(c - '0');
+        if (next < v) return false;
+        v = next;
     }
-    *out = val;
+    *out = v;
     return true;
 }
 
 static bool parseBool(const std::string& s, bool* out)
 {
-    if (s == "true" || s == "1" || s == "yes") {
-        *out = true;
-        return true;
-    }
-    if (s == "false" || s == "0" || s == "no") {
-        *out = false;
-        return true;
-    }
+    if (s == "true" || s == "1" || s == "yes") { *out = true; return true; }
+    if (s == "false" || s == "0" || s == "no") { *out = false; return true; }
     return false;
 }
 
-static bool isPow2(uint64_t v)
-{
-    return v != 0 && (v & (v - 1)) == 0;
-}
+static bool isPow2(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
 
 static bool isValidLaneName(const std::string& name)
 {
     if (name.empty()) return false;
-    for (size_t i = 0; i < name.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(name[i]);
-        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    for (char c : name) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && u != '_' && u != '-') return false;
     }
     return true;
 }
@@ -121,16 +112,13 @@ static void setErrmsg(char** opt_errmsg, const std::string& msg)
 {
     if (!opt_errmsg) return;
     char* copy = static_cast<char*>(std::malloc(msg.size() + 1));
-    if (copy) {
-        std::memcpy(copy, msg.c_str(), msg.size() + 1);
-    }
+    if (copy) std::memcpy(copy, msg.c_str(), msg.size() + 1);
     *opt_errmsg = copy;
 }
 
 struct CStrHash {
     size_t operator()(const char* s) const noexcept
     {
-        // FNV-1a 64-bit
         size_t h = 14695981039346656037ULL;
         while (*s) {
             h ^= static_cast<unsigned char>(*s++);
@@ -152,12 +140,10 @@ struct LaneConfig {
     bool is_default = false;
     bool inherit_primary = false;
     bool preopen = false;
-    bool has_mtu = false;
-    bool has_depth = false;
+    bool reliable_send = false;
     uint64_t mtu = 0;
     uint64_t depth = 0;
     uint32_t min_queue_size = 256;
-    bool reliable_send = false;
     std::vector<std::string> channels;
     std::vector<std::string> prefixes;
 };
@@ -165,7 +151,7 @@ struct LaneConfig {
 struct RoutedConfig {
     std::vector<LaneConfig> lanes;
     size_t default_lane = 0;
-    std::unordered_set<std::string> barrier_channels;
+    std::vector<std::string> barrier_channels;
 };
 
 static bool parseConfigFile(const std::string& path,
@@ -180,121 +166,75 @@ static bool parseConfigFile(const std::string& path,
         return false;
     }
 
-    LaneConfig* current = nullptr;
-    std::unordered_set<std::string> seen_names;
-    std::string raw_line;
+    LaneConfig* cur = nullptr;
+    std::unordered_set<std::string> seen;
+    std::string raw;
     size_t line_no = 0;
+    auto fail = [&](const std::string& msg) {
+        *err = path + ":" + std::to_string(line_no) + ": " + msg;
+        return false;
+    };
 
-    while (std::getline(in, raw_line)) {
+    while (std::getline(in, raw)) {
         ++line_no;
-        size_t comment = raw_line.find_first_of("#;");
-        if (comment != std::string::npos) raw_line.erase(comment);
-        std::string line = trim(raw_line);
+        size_t comment = raw.find_first_of("#;");
+        if (comment != std::string::npos) raw.erase(comment);
+        std::string line = trim(raw);
         if (line.empty()) continue;
 
         if (line.front() == '[' && line.back() == ']') {
-            std::string header = trim(line.substr(1, line.size() - 2));
-            const std::string prefix = "lane:";
-            if (header.compare(0, prefix.size(), prefix) != 0) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid section [" + header + "]";
-                return false;
-            }
-            std::string lane_name = trim(header.substr(prefix.size()));
-            if (!isValidLaneName(lane_name)) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid lane name '" + lane_name + "'";
-                return false;
-            }
-            if (!seen_names.insert(lane_name).second) {
-                *err = path + ":" + std::to_string(line_no) + ": duplicate lane '" + lane_name + "'";
-                return false;
-            }
-            if (out->lanes.size() >= 64) {
-                *err = path + ":" + std::to_string(line_no) + ": at most 64 lanes are supported";
-                return false;
-            }
-            LaneConfig cfg;
-            cfg.name = lane_name;
-            out->lanes.push_back(cfg);
-            current = &out->lanes.back();
+            std::string hdr = trim(line.substr(1, line.size() - 2));
+            if (hdr.compare(0, 5, "lane:") != 0) return fail("invalid section [" + hdr + "]");
+            std::string name = trim(hdr.substr(5));
+            if (!isValidLaneName(name)) return fail("invalid lane name '" + name + "'");
+            if (!seen.insert(name).second) return fail("duplicate lane '" + name + "'");
+            if (out->lanes.size() >= 64) return fail("at most 64 lanes are supported");
+            out->lanes.push_back(LaneConfig{});
+            cur = &out->lanes.back();
+            cur->name = name;
             continue;
         }
 
         size_t eq = line.find('=');
-        if (eq == std::string::npos) {
-            *err = path + ":" + std::to_string(line_no) + ": expected key = value";
-            return false;
-        }
+        if (eq == std::string::npos) return fail("expected key = value");
         std::string key = trim(line.substr(0, eq));
         std::string val = trim(line.substr(eq + 1));
 
-        if (!current) {
-            if (key == "barrier_channel") {
-                if (val.empty()) {
-                    *err = path + ":" + std::to_string(line_no) + ": empty barrier_channel";
-                    return false;
+        if (!cur) {
+            if (key == "barrier_channel" && !val.empty()) {
+                if (std::find(out->barrier_channels.begin(), out->barrier_channels.end(), val) ==
+                    out->barrier_channels.end()) {
+                    out->barrier_channels.push_back(val);
                 }
-                out->barrier_channels.insert(val);
-            } else {
-                *err = path + ":" + std::to_string(line_no) + ": unknown global key '" + key + "'";
-                return false;
+                continue;
             }
-            continue;
+            return fail("invalid global entry '" + key + "'");
         }
 
         if (key == "default") {
-            if (!parseBool(val, &current->is_default)) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid bool for default";
-                return false;
-            }
+            if (!parseBool(val, &cur->is_default)) return fail("invalid bool for default");
         } else if (key == "inherit_primary") {
-            if (!parseBool(val, &current->inherit_primary)) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid bool for inherit_primary";
-                return false;
-            }
+            if (!parseBool(val, &cur->inherit_primary)) return fail("invalid bool for inherit_primary");
         } else if (key == "preopen") {
-            if (!parseBool(val, &current->preopen)) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid bool for preopen";
-                return false;
-            }
+            if (!parseBool(val, &cur->preopen)) return fail("invalid bool for preopen");
+        } else if (key == "reliable_send") {
+            if (!parseBool(val, &cur->reliable_send)) return fail("invalid bool for reliable_send");
         } else if (key == "mtu") {
-            if (!parseU64(val, &current->mtu) || current->mtu == 0) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid mtu";
-                return false;
-            }
-            current->has_mtu = true;
+            if (!parseU64(val, &cur->mtu) || cur->mtu == 0) return fail("invalid mtu");
         } else if (key == "depth") {
-            if (!parseU64(val, &current->depth) || !isPow2(current->depth)) {
-                *err = path + ":" + std::to_string(line_no) + ": depth must be a power of 2";
-                return false;
-            }
-            current->has_depth = true;
+            if (!parseU64(val, &cur->depth) || !isPow2(cur->depth)) return fail("depth must be a power of 2");
         } else if (key == "queue_size") {
             uint64_t q = 0;
-            if (!parseU64(val, &q) || q == 0 || q > 1000000) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid queue_size";
-                return false;
-            }
-            current->min_queue_size = static_cast<uint32_t>(q);
-        } else if (key == "reliable_send") {
-            if (!parseBool(val, &current->reliable_send)) {
-                *err = path + ":" + std::to_string(line_no) + ": invalid bool for reliable_send";
-                return false;
-            }
+            if (!parseU64(val, &q) || q == 0 || q > 1000000) return fail("invalid queue_size");
+            cur->min_queue_size = static_cast<uint32_t>(q);
         } else if (key == "match_channel") {
-            if (val.empty()) {
-                *err = path + ":" + std::to_string(line_no) + ": empty match_channel";
-                return false;
-            }
-            current->channels.push_back(val);
+            if (val.empty()) return fail("empty match_channel");
+            cur->channels.push_back(val);
         } else if (key == "match_prefix") {
-            if (val.empty()) {
-                *err = path + ":" + std::to_string(line_no) + ": empty match_prefix";
-                return false;
-            }
-            current->prefixes.push_back(val);
+            if (val.empty()) return fail("empty match_prefix");
+            cur->prefixes.push_back(val);
         } else {
-            *err = path + ":" + std::to_string(line_no) + ": unknown lane key '" + key + "'";
-            return false;
+            return fail("unknown lane key '" + key + "'");
         }
     }
 
@@ -303,21 +243,18 @@ static bool parseConfigFile(const std::string& path,
         return false;
     }
 
-    size_t default_count = 0;
+    size_t defaults = 0;
     for (size_t i = 0; i < out->lanes.size(); ++i) {
         LaneConfig& lane = out->lanes[i];
-        if (lane.is_default) {
-            out->default_lane = i;
-            ++default_count;
-        }
-        if (lane.inherit_primary || !lane.has_mtu) lane.mtu = primary_mtu;
-        if (lane.inherit_primary || !lane.has_depth) lane.depth = primary_depth;
+        if (lane.is_default) { out->default_lane = i; ++defaults; }
+        if (lane.inherit_primary || lane.mtu == 0) lane.mtu = primary_mtu;
+        if (lane.inherit_primary || lane.depth == 0) lane.depth = primary_depth;
         if (!isPow2(lane.depth)) {
             *err = path + ": lane '" + lane.name + "' resolved depth is not a power of 2";
             return false;
         }
     }
-    if (default_count != 1) {
+    if (defaults != 1) {
         *err = path + ": bus_config must declare exactly one lane with default = true";
         return false;
     }
@@ -341,24 +278,21 @@ struct zcm_routed {
 
     struct RoutedSub;
     struct LaneBinding {
-        RoutedSub* owner_sub = nullptr;
-        size_t lane_idx = 0;
-        zcm_t* lane_zcm = nullptr;
-        zcm_sub_t* lane_sub = nullptr;
+        RoutedSub* owner_sub;
+        size_t lane_idx;
+        zcm_t* lane_zcm;
+        zcm_sub_t* lane_sub;
     };
 
     struct PendingBarrier {
         std::string payload;
         uint64_t mask;
-        PendingBarrier(std::string p, uint64_t m) : payload(std::move(p)), mask(m) {}
     };
 
     struct RoutedSub {
         zcm_sub_t base;  // Must be first so &base casts cleanly to/from RoutedSub*
         zcm_routed* router = nullptr;
         zcm_t* parent_zcm = nullptr;
-        zcm_msg_handler_t user_cb = nullptr;
-        void* user_usr = nullptr;
         bool multi_lane = false;
         std::atomic<bool> cancelled{false};
         uint64_t subscribed_mask = 0;
@@ -375,14 +309,13 @@ struct zcm_routed {
     };
 
     zcm_t* parent_zcm = nullptr;
-    // Owned string storage declared before const char* lookup maps/sets so it
-    // outlives them during destruction. Immutable after zcm_routed_try_create().
+    // Storage declared before const char* lookup tables so strings outlive tables
+    // during destruction. Both are immutable after zcm_routed_try_create().
     std::vector<std::unique_ptr<Lane>> lanes;
-    std::vector<std::string> barrier_storage;
+    std::vector<std::string> barrier_channels;
     size_t default_lane = 0;
     std::unordered_map<const char*, size_t, CStrHash, CStrEq> exact_routes;
     std::vector<PrefixRoute> prefix_routes;
-    std::unordered_set<const char*, CStrHash, CStrEq> barrier_channels;
 
     std::mutex lanes_mutex;
     bool started = false;
@@ -399,21 +332,21 @@ struct zcm_routed {
     std::condition_variable run_cv;
     bool running = false;
 
-    bool isBarrierChannel(const char* channel) const
+    bool isBarrierChannel(const char* ch) const
     {
-        return !barrier_channels.empty() && barrier_channels.count(channel) > 0;
+        for (const std::string& b : barrier_channels) {
+            if (b[0] == ch[0] && std::strcmp(ch, b.c_str()) == 0) return true;
+        }
+        return false;
     }
 
-    size_t routeChannel(const char* channel) const
+    size_t routeChannel(const char* ch) const
     {
-        auto it = exact_routes.find(channel);
+        auto it = exact_routes.find(ch);
         if (it != exact_routes.end()) return it->second;
-        const char c0 = channel[0];
-        for (size_t i = 0; i < prefix_routes.size(); ++i) {
-            const PrefixRoute& pfx = prefix_routes[i];
-            if (pfx.ptr[0] == c0 && std::strncmp(channel, pfx.ptr, pfx.len) == 0) {
-                return pfx.lane;
-            }
+        const char c0 = ch[0];
+        for (const PrefixRoute& p : prefix_routes) {
+            if (p.ptr[0] == c0 && std::strncmp(ch, p.ptr, p.len) == 0) return p.lane;
         }
         return default_lane;
     }
@@ -428,12 +361,11 @@ struct zcm_routed {
             if (rc != ZCM_EOK || !lane.zcm) {
                 ZCM_DEBUG("zcm_routed: failed to open lane '%s' (%s): %s",
                           lane.cfg.name.c_str(), lane.url.c_str(), err ? err : zcm_strerrno(rc));
-                if (err) std::free(err);
+                std::free(err);
                 lane.zcm = nullptr;
                 return nullptr;
             }
-            uint32_t q = std::max(user_queue_size, lane.cfg.min_queue_size);
-            zcm_set_queue_size(lane.zcm, q);
+            zcm_set_queue_size(lane.zcm, std::max(user_queue_size, lane.cfg.min_queue_size));
             if (paused) zcm_pause(lane.zcm);
             lane.fast_zcm.store(lane.zcm, std::memory_order_release);
         }
@@ -457,10 +389,10 @@ struct zcm_routed {
         RoutedSub* rsub = binding->owner_sub;
         if (rsub->cancelled.load(std::memory_order_acquire)) return;
 
+        zcm_recv_buf_t forwarded = *rbuf;
+        forwarded.zcm = rsub->parent_zcm;
         if (!rsub->multi_lane) {
-            zcm_recv_buf_t forwarded = *rbuf;
-            forwarded.zcm = rsub->parent_zcm;
-            rsub->user_cb(&forwarded, channel, rsub->user_usr);
+            rsub->base.callback(&forwarded, channel, rsub->base.usr);
             return;
         }
 
@@ -474,10 +406,8 @@ struct zcm_routed {
                     if (it->payload == payload) break;
                 }
                 if (it == rsub->pending_barriers.end()) {
-                    if (rsub->pending_barriers.size() >= 64) {
-                        rsub->pending_barriers.pop_front();
-                    }
-                    rsub->pending_barriers.push_back(PendingBarrier{payload, 0});
+                    if (rsub->pending_barriers.size() >= 64) rsub->pending_barriers.pop_front();
+                    rsub->pending_barriers.push_back(PendingBarrier{std::move(payload), 0});
                     it = rsub->pending_barriers.end() - 1;
                 }
                 it->mask |= (uint64_t(1) << binding->lane_idx);
@@ -490,46 +420,41 @@ struct zcm_routed {
         }
 
         std::lock_guard<std::mutex> lk(rsub->cb_mutex);
-        zcm_recv_buf_t forwarded = *rbuf;
-        forwarded.zcm = rsub->parent_zcm;
-        rsub->user_cb(&forwarded, channel, rsub->user_usr);
+        rsub->base.callback(&forwarded, channel, rsub->base.usr);
+    }
+
+    static int publishOnce(Lane& lane, zcm_t* lz, const char* ch, const uint8_t* data, uint32_t len)
+    {
+        int rc = zcm_publish(lz, ch, data, len);
+        if (rc == ZCM_EAGAIN && lane.cfg.reliable_send) {
+            // Drain only sendQueue (never touches recv/dispatch or Python GIL).
+            zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(lz->impl));
+            rc = zcm_publish(lz, ch, data, len);
+        }
+        return rc;
     }
 
     int publishToLane(size_t idx, const char* channel, const uint8_t* data, uint32_t len)
     {
         Lane& lane = *lanes[idx];
-        auto publish_with_reliability = [&](zcm_t* lz) -> int {
-            if (!lane.cfg.reliable_send) {
-                return zcm_publish(lz, channel, data, len);
-            }
-            std::lock_guard<std::mutex> slk(lane.send_mutex);
-            int rc = zcm_publish(lz, channel, data, len);
-            if (rc == ZCM_EAGAIN) {
-                // Drain only the send queue (never touches recv/dispatch or Python GIL).
-                zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(lz->impl));
-                rc = zcm_publish(lz, channel, data, len);
-            }
-            return rc;
-        };
-
-        // Steady-state fast path: lane is already open and ZeroCM_sender is running,
-        // so publishing avoids lanes_mutex entirely (never blocked by a concurrent
-        // subscribe() opening/mlocking another lane).
-        zcm_t* fast = lane.fast_zcm.load(std::memory_order_acquire);
-        if (fast && lane.sender_started.load(std::memory_order_acquire)) {
+        // Lock-free steady-state path: avoids blocking on lanes_mutex if another
+        // thread is lazily opening/mlocking a different lane in subscribe().
+        zcm_t* lz = lane.fast_zcm.load(std::memory_order_acquire);
+        if (lz && lane.sender_started.load(std::memory_order_acquire)) {
             lane.has_activity.store(true, std::memory_order_relaxed);
-            return publish_with_reliability(fast);
+            if (!lane.cfg.reliable_send) return zcm_publish(lz, channel, data, len);
+            std::lock_guard<std::mutex> slk(lane.send_mutex);
+            return publishOnce(lane, lz, channel, data, len);
         }
 
-        zcm_t* lane_zcm = nullptr;
 #ifdef __linux__
         bool apply_start_aff = false;
         cpu_set_t start_aff{};
 #endif
         {
             std::lock_guard<std::mutex> lk(lanes_mutex);
-            lane_zcm = ensureLaneLocked(idx, false);
-            if (!lane_zcm) return ZCM_ECONNECT;
+            lz = ensureLaneLocked(idx, false);
+            if (!lz) return ZCM_ECONNECT;
             lane.has_activity.store(true, std::memory_order_release);
 #ifdef __linux__
             if (has_start_affinity && !lane.sender_started.load(std::memory_order_acquire)) {
@@ -538,24 +463,16 @@ struct zcm_routed {
             }
 #endif
         }
-        if (!lane.sender_started.load(std::memory_order_acquire)) {
-            std::lock_guard<std::mutex> slk(lane.send_mutex);
-            if (!lane.sender_started.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> slk(lane.send_mutex);
+        if (!lane.sender_started.load(std::memory_order_relaxed)) {
 #ifdef __linux__
-                ScopedStartAffinity guard(apply_start_aff, start_aff);
+            ScopedStartAffinity guard(apply_start_aff, start_aff);
 #endif
-                int rc = zcm_publish(lane_zcm, channel, data, len);
-                if (rc == ZCM_EAGAIN && lane.cfg.reliable_send) {
-                    zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(lane_zcm->impl));
-                    rc = zcm_publish(lane_zcm, channel, data, len);
-                }
-                if (rc == ZCM_EOK) {
-                    lane.sender_started.store(true, std::memory_order_release);
-                }
-                return rc;
-            }
+            int rc = publishOnce(lane, lz, channel, data, len);
+            if (rc == ZCM_EOK) lane.sender_started.store(true, std::memory_order_release);
+            return rc;
         }
-        return publish_with_reliability(lane_zcm);
+        return publishOnce(lane, lz, channel, data, len);
     }
 
     int publish(const char* channel, const uint8_t* data, uint32_t len)
@@ -572,33 +489,35 @@ struct zcm_routed {
         return publishToLane(routeChannel(channel), channel, data, len);
     }
 
-    // Reap any partially-subscribed RoutedSubs whose nonblocking rollback got EAGAIN.
+    // Unsubscribes remaining lane bindings; returns ZCM_EOK when all are done,
+    // ZCM_EAGAIN if nonblocking and a lane is busy, or first hard error.
+    static int tryUnsubscribeBindings(RoutedSub* rsub, bool blocking)
+    {
+        int first_err = ZCM_EOK;
+        for (LaneBinding& b : rsub->bindings) {
+            if (!b.lane_sub) continue;
+            int rc = blocking
+                ? zcm_unsubscribe(b.lane_zcm, b.lane_sub)
+                : zcm_try_unsubscribe(b.lane_zcm, b.lane_sub);
+            if (!blocking && rc == ZCM_EAGAIN) return ZCM_EAGAIN;
+            if (rc != ZCM_EOK && first_err == ZCM_EOK) first_err = rc;
+            b.lane_sub = nullptr;
+        }
+        return first_err;
+    }
+
     // Caller must hold lanes_mutex.
     void drainOrphansLocked(bool blocking)
     {
-        size_t write_idx = 0;
-        for (size_t i = 0; i < orphan_subs.size(); ++i) {
-            RoutedSub* rsub = orphan_subs[i];
-            bool all_done = true;
-            for (size_t j = 0; j < rsub->bindings.size(); ++j) {
-                LaneBinding& b = rsub->bindings[j];
-                if (!b.lane_sub) continue;
-                int rc = blocking
-                    ? zcm_unsubscribe(b.lane_zcm, b.lane_sub)
-                    : zcm_try_unsubscribe(b.lane_zcm, b.lane_sub);
-                if (rc == ZCM_EAGAIN) {
-                    all_done = false;
-                } else {
-                    b.lane_sub = nullptr;
-                }
-            }
-            if (all_done) {
-                delete rsub;
+        size_t keep = 0;
+        for (RoutedSub* rsub : orphan_subs) {
+            if (tryUnsubscribeBindings(rsub, blocking) == ZCM_EAGAIN) {
+                orphan_subs[keep++] = rsub;
             } else {
-                orphan_subs[write_idx++] = rsub;
+                delete rsub;
             }
         }
-        orphan_subs.resize(write_idx);
+        orphan_subs.resize(keep);
     }
 
     zcm_sub_t* subscribe(const char* channel, zcm_msg_handler_t cb, void* usr, bool blocking)
@@ -607,11 +526,8 @@ struct zcm_routed {
         std::string ch(channel);
 
         std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
-        if (blocking) {
-            lk.lock();
-        } else if (!lk.try_lock()) {
-            return nullptr;
-        }
+        if (blocking) lk.lock();
+        else if (!lk.try_lock()) return nullptr;
         if (!orphan_subs.empty()) drainOrphansLocked(blocking);
 
         std::unique_ptr<RoutedSub> rsub(new RoutedSub());
@@ -622,10 +538,8 @@ struct zcm_routed {
         rsub->base.usr = usr;
         rsub->router = this;
         rsub->parent_zcm = parent_zcm;
-        rsub->user_cb = cb;
-        rsub->user_usr = usr;
 
-        // Match-nothing regexes used by zcm-bridge / bridge launchers when one direction is disabled.
+        // Match-nothing regexes used by zcm-bridge / bridge launchers for disabled directions.
         if (ch == "(a^)" || ch == "(^$)") {
             rsub->base.regex = 1;
             RoutedSub* raw = rsub.release();
@@ -637,52 +551,27 @@ struct zcm_routed {
         rsub->base.regex = literal ? 0 : 1;
 
         std::vector<size_t> target_lanes;
-        if (literal) {
-            target_lanes.push_back(routeChannel(channel));
-        } else {
-            for (size_t i = 0; i < lanes.size(); ++i) target_lanes.push_back(i);
-        }
+        if (literal) target_lanes.push_back(routeChannel(channel));
+        else for (size_t i = 0; i < lanes.size(); ++i) target_lanes.push_back(i);
 
         rsub->multi_lane = target_lanes.size() > 1;
-        rsub->bindings.resize(target_lanes.size());
-        for (size_t k = 0; k < target_lanes.size(); ++k) {
-            size_t idx = target_lanes[k];
-            // Open without starting recv threads yet so zcm_subscribe() invokes
-            // recvmsg_enable() (snapping the ipcshm reader cursor to head) before
-            // the receiver thread begins consuming messages.
+        rsub->bindings.reserve(target_lanes.size());
+        for (size_t idx : target_lanes) {
+            // Open without starting recv threads yet so zcm_subscribe() calls
+            // recvmsg_enable() (snapping the ipcshm reader cursor) before reading.
             zcm_t* lz = ensureLaneLocked(idx, false);
-            if (!lz) {
-                return nullptr;
-            }
-            rsub->bindings[k].owner_sub = rsub.get();
-            rsub->bindings[k].lane_idx = idx;
-            rsub->bindings[k].lane_zcm = lz;
+            if (!lz) return nullptr;
+            rsub->bindings.push_back(LaneBinding{rsub.get(), idx, lz, nullptr});
             rsub->subscribed_mask |= (uint64_t(1) << idx);
         }
 
-        for (size_t k = 0; k < rsub->bindings.size(); ++k) {
-            LaneBinding& b = rsub->bindings[k];
+        for (LaneBinding& b : rsub->bindings) {
             zcm_sub_t* sub = blocking
                 ? zcm_subscribe(b.lane_zcm, channel, &onLaneMessage, &b)
                 : zcm_try_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
             if (!sub) {
-                // Roll back any subscriptions registered so far without spinning on EAGAIN
-                // (spinning while holding Python's GIL would deadlock a lane handler waiting on GIL).
                 rsub->cancelled.store(true, std::memory_order_release);
-                bool all_unsub = true;
-                for (size_t j = 0; j < k; ++j) {
-                    LaneBinding& prev = rsub->bindings[j];
-                    if (!prev.lane_sub) continue;
-                    int rc = blocking
-                        ? zcm_unsubscribe(prev.lane_zcm, prev.lane_sub)
-                        : zcm_try_unsubscribe(prev.lane_zcm, prev.lane_sub);
-                    if (rc == ZCM_EAGAIN) {
-                        all_unsub = false;
-                    } else {
-                        prev.lane_sub = nullptr;
-                    }
-                }
-                if (!all_unsub) {
+                if (tryUnsubscribeBindings(rsub.get(), blocking) == ZCM_EAGAIN) {
                     orphan_subs.push_back(rsub.release());
                 }
                 return nullptr;
@@ -690,9 +579,7 @@ struct zcm_routed {
             b.lane_sub = sub;
         }
 
-        for (size_t k = 0; k < rsub->bindings.size(); ++k) {
-            ensureLaneLocked(rsub->bindings[k].lane_idx, true);
-        }
+        for (const LaneBinding& b : rsub->bindings) ensureLaneLocked(b.lane_idx, true);
 
         RoutedSub* raw = rsub.release();
         active_subs.insert(raw);
@@ -705,46 +592,23 @@ struct zcm_routed {
         RoutedSub* rsub = reinterpret_cast<RoutedSub*>(sub);
 
         std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
-        if (blocking) {
-            lk.lock();
-        } else if (!lk.try_lock()) {
-            return ZCM_EAGAIN;
-        }
+        if (blocking) lk.lock();
+        else if (!lk.try_lock()) return ZCM_EAGAIN;
         if (!orphan_subs.empty()) drainOrphansLocked(blocking);
-
-        if (active_subs.find(rsub) == active_subs.end()) {
-            return ZCM_EINVALID;
-        }
+        if (active_subs.find(rsub) == active_subs.end()) return ZCM_EINVALID;
 
         if (blocking) {
             active_subs.erase(rsub);
             lk.unlock();
-            int first_err = ZCM_EOK;
-            for (size_t i = 0; i < rsub->bindings.size(); ++i) {
-                LaneBinding& b = rsub->bindings[i];
-                if (b.lane_sub) {
-                    int rc = zcm_unsubscribe(b.lane_zcm, b.lane_sub);
-                    if (rc != ZCM_EOK && first_err == ZCM_EOK) first_err = rc;
-                    b.lane_sub = nullptr;
-                }
-            }
+            int rc = tryUnsubscribeBindings(rsub, true);
             delete rsub;
-            return first_err;
+            return rc;
         }
-
-        // Nonblocking path (Cython GIL): unsubscribe incrementally so partial
-        // progress is preserved if another lane returns ZCM_EAGAIN.
-        for (size_t i = 0; i < rsub->bindings.size(); ++i) {
-            LaneBinding& b = rsub->bindings[i];
-            if (!b.lane_sub) continue;
-            int rc = zcm_try_unsubscribe(b.lane_zcm, b.lane_sub);
-            if (rc == ZCM_EAGAIN) return ZCM_EAGAIN;
-            if (rc != ZCM_EOK) return rc;
-            b.lane_sub = nullptr;
-        }
+        int rc = tryUnsubscribeBindings(rsub, false);
+        if (rc == ZCM_EAGAIN) return ZCM_EAGAIN;
         active_subs.erase(rsub);
         delete rsub;
-        return ZCM_EOK;
+        return rc;
     }
 
     void start()
@@ -758,11 +622,7 @@ struct zcm_routed {
         started = true;
         for (size_t i = 0; i < lanes.size(); ++i) {
             Lane& lane = *lanes[i];
-            if (lane.cfg.preopen && !lane.zcm) {
-                // Map/mlock real-time lanes during startup without starting any
-                // receiver or sender threads, eliminating first-publish page faults.
-                ensureLaneLocked(i, false);
-            }
+            if (lane.cfg.preopen && !lane.zcm) ensureLaneLocked(i, false);
             if (lane.zcm && lane.receiving && !lane.started) {
                 zcm_start(lane.zcm);
                 lane.started = true;
@@ -773,10 +633,7 @@ struct zcm_routed {
 
     void run()
     {
-        {
-            std::lock_guard<std::mutex> rlk(run_mutex);
-            running = true;
-        }
+        { std::lock_guard<std::mutex> rlk(run_mutex); running = true; }
         start();
         std::unique_lock<std::mutex> rlk(run_mutex);
         run_cv.wait(rlk, [this]() { return !running; });
@@ -787,49 +644,28 @@ struct zcm_routed {
         std::vector<zcm_t*> to_stop;
         {
             std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
-            if (blocking) {
-                lk.lock();
-            } else if (!lk.try_lock()) {
-                return ZCM_EAGAIN;
-            }
+            if (blocking) lk.lock();
+            else if (!lk.try_lock()) return ZCM_EAGAIN;
             if (!orphan_subs.empty()) drainOrphansLocked(blocking);
 
-            if (!blocking) {
-                for (size_t i = 0; i < lanes.size(); ++i) {
-                    Lane& lane = *lanes[i];
-                    if (lane.zcm && (lane.started || lane.has_activity.load(std::memory_order_acquire))) {
-                        int rc = zcm_try_stop(lane.zcm);
-                        if (rc == ZCM_EAGAIN) return ZCM_EAGAIN;
-                        lane.started = false;
-                        lane.has_activity.store(false, std::memory_order_release);
-                        lane.sender_started.store(false, std::memory_order_release);
-                    }
+            for (auto& lp : lanes) {
+                Lane& lane = *lp;
+                if (!lane.zcm || (!lane.started && !lane.has_activity.load(std::memory_order_acquire))) {
+                    continue;
                 }
-                started = false;
-            } else {
-                started = false;
-                for (size_t i = 0; i < lanes.size(); ++i) {
-                    Lane& lane = *lanes[i];
-                    if (lane.zcm && (lane.started || lane.has_activity.load(std::memory_order_acquire))) {
-                        to_stop.push_back(lane.zcm);
-                        lane.started = false;
-                        lane.has_activity.store(false, std::memory_order_release);
-                        lane.sender_started.store(false, std::memory_order_release);
-                    }
+                if (!blocking) {
+                    if (zcm_try_stop(lane.zcm) == ZCM_EAGAIN) return ZCM_EAGAIN;
+                } else {
+                    to_stop.push_back(lane.zcm);
                 }
+                lane.started = false;
+                lane.has_activity.store(false, std::memory_order_release);
+                lane.sender_started.store(false, std::memory_order_release);
             }
+            started = false;
         }
-
-        if (blocking) {
-            for (size_t i = 0; i < to_stop.size(); ++i) {
-                zcm_stop(to_stop[i]);
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> rlk(run_mutex);
-            running = false;
-        }
+        for (zcm_t* lz : to_stop) zcm_stop(lz);
+        { std::lock_guard<std::mutex> rlk(run_mutex); running = false; }
         run_cv.notify_all();
         return ZCM_EOK;
     }
@@ -838,18 +674,14 @@ struct zcm_routed {
     {
         std::lock_guard<std::mutex> lk(lanes_mutex);
         paused = true;
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i]->zcm) zcm_pause(lanes[i]->zcm);
-        }
+        for (auto& lp : lanes) if (lp->zcm) zcm_pause(lp->zcm);
     }
 
     void resume()
     {
         std::lock_guard<std::mutex> lk(lanes_mutex);
         paused = false;
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i]->zcm) zcm_resume(lanes[i]->zcm);
-        }
+        for (auto& lp : lanes) if (lp->zcm) zcm_resume(lp->zcm);
     }
 
     int flush(bool blocking)
@@ -857,24 +689,19 @@ struct zcm_routed {
         std::vector<std::pair<zcm_t*, bool>> active;
         {
             std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
-            if (blocking) {
-                lk.lock();
-            } else if (!lk.try_lock()) {
-                return ZCM_EAGAIN;
-            }
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                if (lanes[i]->zcm) {
-                    active.push_back(std::make_pair(lanes[i]->zcm, lanes[i]->receiving));
-                }
+            if (blocking) lk.lock();
+            else if (!lk.try_lock()) return ZCM_EAGAIN;
+            for (auto& lp : lanes) {
+                if (lp->zcm) active.emplace_back(lp->zcm, lp->receiving);
             }
         }
-        for (size_t i = 0; i < active.size(); ++i) {
+        for (const auto& entry : active) {
             if (blocking) {
-                zcm_flush(active[i].first);
-            } else if (!active[i].second) {
-                zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(active[i].first->impl));
+                zcm_flush(entry.first);
+            } else if (!entry.second) {
+                zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(entry.first->impl));
             } else {
-                int rc = zcm_try_flush(active[i].first);
+                int rc = zcm_try_flush(entry.first);
                 if (rc != ZCM_EOK) return rc;
             }
         }
@@ -886,67 +713,45 @@ struct zcm_routed {
         std::vector<std::pair<zcm_t*, uint32_t>> targets;
         {
             std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
-            if (blocking) {
-                lk.lock();
-            } else if (!lk.try_lock()) {
-                return ZCM_EAGAIN;
-            }
-            if (!blocking) {
-                for (size_t i = 0; i < lanes.size(); ++i) {
-                    Lane& lane = *lanes[i];
-                    if (lane.zcm) {
-                        uint32_t eff = std::max(numMsgs, lane.cfg.min_queue_size);
-                        int rc = zcm_try_set_queue_size(lane.zcm, eff);
-                        if (rc != ZCM_EOK) return rc;
-                    }
+            if (blocking) lk.lock();
+            else if (!lk.try_lock()) return ZCM_EAGAIN;
+            for (auto& lp : lanes) {
+                if (!lp->zcm) continue;
+                uint32_t eff = std::max(numMsgs, lp->cfg.min_queue_size);
+                if (!blocking) {
+                    int rc = zcm_try_set_queue_size(lp->zcm, eff);
+                    if (rc != ZCM_EOK) return rc;
+                } else {
+                    targets.emplace_back(lp->zcm, eff);
                 }
-                user_queue_size = numMsgs;
-                return ZCM_EOK;
             }
             user_queue_size = numMsgs;
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                Lane& lane = *lanes[i];
-                if (lane.zcm) {
-                    targets.push_back(std::make_pair(lane.zcm, std::max(numMsgs, lane.cfg.min_queue_size)));
-                }
-            }
         }
-        for (size_t i = 0; i < targets.size(); ++i) {
-            zcm_set_queue_size(targets[i].first, targets[i].second);
-        }
+        for (const auto& t : targets) zcm_set_queue_size(t.first, t.second);
         return ZCM_EOK;
+    }
+
+    std::vector<zcm_t*> receivingLanes()
+    {
+        std::vector<zcm_t*> out;
+        std::lock_guard<std::mutex> lk(lanes_mutex);
+        for (auto& lp : lanes) if (lp->zcm && lp->receiving) out.push_back(lp->zcm);
+        return out;
     }
 
     int handle()
     {
-        zcm_t* single = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(lanes_mutex);
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                if (lanes[i]->zcm && lanes[i]->receiving) {
-                    if (single) return ZCM_EUNIMPL;
-                    single = lanes[i]->zcm;
-                }
-            }
-        }
-        if (!single) return ZCM_EAGAIN;
-        return zcm_handle(single);
+        auto receivers = receivingLanes();
+        if (receivers.empty()) return ZCM_EAGAIN;
+        if (receivers.size() > 1) return ZCM_EUNIMPL;
+        return zcm_handle(receivers[0]);
     }
 
     int handleNonblock()
     {
-        std::vector<zcm_t*> receivers;
-        {
-            std::lock_guard<std::mutex> lk(lanes_mutex);
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                if (lanes[i]->zcm && lanes[i]->receiving) {
-                    receivers.push_back(lanes[i]->zcm);
-                }
-            }
-        }
         int best = ZCM_EAGAIN;
-        for (size_t i = 0; i < receivers.size(); ++i) {
-            int rc = zcm_handle_nonblock(receivers[i]);
+        for (zcm_t* lz : receivingLanes()) {
+            int rc = zcm_handle_nonblock(lz);
             if (rc == ZCM_EOK) best = ZCM_EOK;
             else if (rc != ZCM_EAGAIN && best != ZCM_EOK) best = rc;
         }
@@ -956,19 +761,10 @@ struct zcm_routed {
     int queryDrops(uint64_t* out_drops)
     {
         if (!out_drops) return ZCM_EINVALID;
-        std::vector<zcm_t*> receivers;
-        {
-            std::lock_guard<std::mutex> lk(lanes_mutex);
-            for (size_t i = 0; i < lanes.size(); ++i) {
-                if (lanes[i]->zcm && lanes[i]->receiving) {
-                    receivers.push_back(lanes[i]->zcm);
-                }
-            }
-        }
         uint64_t total = 0;
-        for (size_t i = 0; i < receivers.size(); ++i) {
+        for (zcm_t* lz : receivingLanes()) {
             uint64_t d = 0;
-            int rc = zcm_query_drops(receivers[i], &d);
+            int rc = zcm_query_drops(lz, &d);
             if (rc != ZCM_EOK) return rc;
             total += d;
         }
@@ -981,12 +777,10 @@ struct zcm_routed {
         if (!name) return ZCM_EINVALID;
         std::lock_guard<std::mutex> lk(lanes_mutex);
         int rc = ZCM_EOK;
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i]->zcm) {
-                std::string lane_name = std::string(name) + "_" + lanes[i]->cfg.name;
-                int r = zcm_write_topology(lanes[i]->zcm, lane_name.c_str());
-                if (r != ZCM_EOK) rc = r;
-            }
+        for (auto& lp : lanes) {
+            if (!lp->zcm) continue;
+            int r = zcm_write_topology(lp->zcm, (std::string(name) + "_" + lp->cfg.name).c_str());
+            if (r != ZCM_EOK) rc = r;
         }
         return rc;
     }
@@ -995,20 +789,15 @@ struct zcm_routed {
     {
         stop(true);
         drainOrphansLocked(true);
-        for (auto it = active_subs.begin(); it != active_subs.end(); ++it) {
-            RoutedSub* rsub = *it;
-            for (size_t i = 0; i < rsub->bindings.size(); ++i) {
-                if (rsub->bindings[i].lane_sub) {
-                    zcm_unsubscribe(rsub->bindings[i].lane_zcm, rsub->bindings[i].lane_sub);
-                }
-            }
+        for (RoutedSub* rsub : active_subs) {
+            tryUnsubscribeBindings(rsub, true);
             delete rsub;
         }
         active_subs.clear();
-        for (size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i]->zcm) {
-                zcm_destroy(lanes[i]->zcm);
-                lanes[i]->zcm = nullptr;
+        for (auto& lp : lanes) {
+            if (lp->zcm) {
+                zcm_destroy(lp->zcm);
+                lp->zcm = nullptr;
             }
         }
     }
@@ -1022,9 +811,7 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
 
     const char* addr = zcm_url_address(url);
     std::string base_ring = (addr && addr[0]) ? addr : "default";
-
-    uint64_t primary_mtu = 4096;
-    uint64_t primary_depth = 128;
+    uint64_t primary_mtu = 4096, primary_depth = 128;
     bool unlocked = false;
     std::string config_path;
 
@@ -1033,18 +820,11 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
         const char* k = opts->name[i];
         const char* v = opts->value[i];
         if (!k || !v) continue;
-        if (std::strcmp(k, "bus_config") == 0) {
-            config_path = v;
-        } else if (std::strcmp(k, "mtu") == 0) {
-            uint64_t tmp = 0;
-            if (parseU64(v, &tmp) && tmp > 0) primary_mtu = tmp;
-        } else if (std::strcmp(k, "depth") == 0) {
-            uint64_t tmp = 0;
-            if (parseU64(v, &tmp) && tmp > 0) primary_depth = tmp;
-        } else if (std::strcmp(k, "mlock") == 0) {
-            uint64_t tmp = 1;
-            if (parseU64(v, &tmp) && tmp == 0) unlocked = true;
-        }
+        uint64_t tmp = 0;
+        if (std::strcmp(k, "bus_config") == 0) config_path = v;
+        else if (std::strcmp(k, "mtu") == 0 && parseU64(v, &tmp) && tmp > 0) primary_mtu = tmp;
+        else if (std::strcmp(k, "depth") == 0 && parseU64(v, &tmp) && tmp > 0) primary_depth = tmp;
+        else if (std::strcmp(k, "mlock") == 0 && parseU64(v, &tmp) && tmp == 0) unlocked = true;
     }
 
     if (config_path.empty()) {
@@ -1063,30 +843,19 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
     std::unique_ptr<zcm_routed> impl(new zcm_routed());
     impl->parent_zcm = z;
     impl->default_lane = cfg.default_lane;
-    impl->barrier_storage.reserve(cfg.barrier_channels.size());
-    for (auto it = cfg.barrier_channels.begin(); it != cfg.barrier_channels.end(); ++it) {
-        impl->barrier_storage.push_back(*it);
-    }
-    for (size_t i = 0; i < impl->barrier_storage.size(); ++i) {
-        impl->barrier_channels.insert(impl->barrier_storage[i].c_str());
-    }
+    impl->barrier_channels = std::move(cfg.barrier_channels);
 
     const std::string mlock_str = unlocked ? "0" : "1";
     for (size_t i = 0; i < cfg.lanes.size(); ++i) {
         std::unique_ptr<zcm_routed::Lane> lane(new zcm_routed::Lane());
-        lane->cfg = cfg.lanes[i];
+        lane->cfg = std::move(cfg.lanes[i]);
         std::ostringstream oss;
         oss << "ipcshm://" << base_ring << "_" << lane->cfg.name
-            << "?mtu=" << lane->cfg.mtu
-            << "&depth=" << lane->cfg.depth
-            << "&mlock=" << mlock_str;
+            << "?mtu=" << lane->cfg.mtu << "&depth=" << lane->cfg.depth << "&mlock=" << mlock_str;
         lane->url = oss.str();
 
-        for (size_t j = 0; j < lane->cfg.channels.size(); ++j) {
-            impl->exact_routes[lane->cfg.channels[j].c_str()] = i;
-        }
-        for (size_t j = 0; j < lane->cfg.prefixes.size(); ++j) {
-            const std::string& p = lane->cfg.prefixes[j];
+        for (const std::string& ch : lane->cfg.channels) impl->exact_routes[ch.c_str()] = i;
+        for (const std::string& p : lane->cfg.prefixes) {
             impl->prefix_routes.push_back(zcm_routed::PrefixRoute{p.c_str(), p.size(), i});
         }
         impl->lanes.push_back(std::move(lane));
@@ -1097,41 +866,24 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
 }
 
 void zcm_routed_destroy(zcm_routed_t* zcm) { delete zcm; }
-
-int zcm_routed_publish(zcm_routed_t* zcm, const char* channel, const uint8_t* data, uint32_t len)
-{ return zcm->publish(channel, data, len); }
-
-zcm_sub_t* zcm_routed_subscribe(zcm_routed_t* zcm, const char* channel, zcm_msg_handler_t cb, void* usr)
-{ return zcm->subscribe(channel, cb, usr, true); }
-
-int zcm_routed_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub)
-{ return zcm->unsubscribe(sub, true); }
-
+int zcm_routed_publish(zcm_routed_t* zcm, const char* ch, const uint8_t* data, uint32_t len) { return zcm->publish(ch, data, len); }
+zcm_sub_t* zcm_routed_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr) { return zcm->subscribe(ch, cb, usr, true); }
+int zcm_routed_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub) { return zcm->unsubscribe(sub, true); }
 void zcm_routed_flush(zcm_routed_t* zcm) { zcm->flush(true); }
 void zcm_routed_run(zcm_routed_t* zcm) { zcm->run(); }
 void zcm_routed_start(zcm_routed_t* zcm) { zcm->start(); }
 void zcm_routed_stop(zcm_routed_t* zcm) { zcm->stop(true); }
 void zcm_routed_pause(zcm_routed_t* zcm) { zcm->pause(); }
 void zcm_routed_resume(zcm_routed_t* zcm) { zcm->resume(); }
-int  zcm_routed_handle(zcm_routed_t* zcm) { return zcm->handle(); }
-int  zcm_routed_handle_nonblock(zcm_routed_t* zcm) { return zcm->handleNonblock(); }
-void zcm_routed_set_queue_size(zcm_routed_t* zcm, uint32_t numMsgs) { zcm->setQueueSize(numMsgs, true); }
-int  zcm_routed_query_drops(zcm_routed_t* zcm, uint64_t* out_drops) { return zcm->queryDrops(out_drops); }
-int  zcm_routed_write_topology(zcm_routed_t* zcm, const char* name) { return zcm->writeTopology(name); }
-
-zcm_sub_t* zcm_routed_try_subscribe(zcm_routed_t* zcm, const char* channel, zcm_msg_handler_t cb, void* usr)
-{ return zcm->subscribe(channel, cb, usr, false); }
-
-int zcm_routed_try_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub)
-{ return zcm->unsubscribe(sub, false); }
-
-int zcm_routed_try_flush(zcm_routed_t* zcm)
-{ return zcm->flush(false); }
-
-int zcm_routed_try_stop(zcm_routed_t* zcm)
-{ return zcm->stop(false); }
-
-int zcm_routed_try_set_queue_size(zcm_routed_t* zcm, uint32_t numMsgs)
-{ return zcm->setQueueSize(numMsgs, false); }
+int zcm_routed_handle(zcm_routed_t* zcm) { return zcm->handle(); }
+int zcm_routed_handle_nonblock(zcm_routed_t* zcm) { return zcm->handleNonblock(); }
+void zcm_routed_set_queue_size(zcm_routed_t* zcm, uint32_t n) { zcm->setQueueSize(n, true); }
+int zcm_routed_query_drops(zcm_routed_t* zcm, uint64_t* out) { return zcm->queryDrops(out); }
+int zcm_routed_write_topology(zcm_routed_t* zcm, const char* name) { return zcm->writeTopology(name); }
+zcm_sub_t* zcm_routed_try_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr) { return zcm->subscribe(ch, cb, usr, false); }
+int zcm_routed_try_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub) { return zcm->unsubscribe(sub, false); }
+int zcm_routed_try_flush(zcm_routed_t* zcm) { return zcm->flush(false); }
+int zcm_routed_try_stop(zcm_routed_t* zcm) { return zcm->stop(false); }
+int zcm_routed_try_set_queue_size(zcm_routed_t* zcm, uint32_t n) { return zcm->setQueueSize(n, false); }
 
 }  // extern "C"
