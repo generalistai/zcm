@@ -438,6 +438,7 @@ int zcm_blocking_t::publish(const char* channel, const uint8_t* data, uint32_t l
         unique_lock<mutex> lk(sendStateMutex);
         if (sendThreadState == THREAD_STATE_STOPPED) {
             sendThreadState = THREAD_STATE_RUNNING;
+            sendQueue.enable();
             sendThread = thread{&zcm_blocking::sendThreadFunc, this};
         }
     }
@@ -543,36 +544,54 @@ int zcm_blocking_t::flush(bool block)
     size_t n;
 
     {
-        sendQueue.disable();
+        {
+            lock_guard<mutex> stateLk(sendStateMutex);
+            sendQueue.disable();
+        }
 
         unique_lock<mutex> lk(sendOneMutex, defer_lock);
 
         if (block) lk.lock();
         else if (!lk.try_lock()) {
-            sendQueue.enable();
+            {
+                lock_guard<mutex> stateLk(sendStateMutex);
+                if (sendThreadState != THREAD_STATE_HALTING) sendQueue.enable();
+            }
             sendPauseCond.notify_all();
             return ZCM_EAGAIN;
         }
 
-        sendQueue.enable();
+        {
+            lock_guard<mutex> stateLk(sendStateMutex);
+            if (sendThreadState != THREAD_STATE_HALTING) sendQueue.enable();
+        }
         n = sendQueue.numMessages();
         for (size_t i = 0; i < n; ++i) sendOneMessage(false);
     }
     sendPauseCond.notify_all();
 
     {
-        recvQueue.disable();
+        {
+            lock_guard<mutex> stateLk(hndlStateMutex);
+            recvQueue.disable();
+        }
 
         unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
         if (block) lk.lock();
         else if (!lk.try_lock()) {
-            recvQueue.enable();
+            {
+                lock_guard<mutex> stateLk(hndlStateMutex);
+                if (hndlThreadState != THREAD_STATE_HALTING) recvQueue.enable();
+            }
             hndlPauseCond.notify_all();
             return ZCM_EAGAIN;
         }
 
-        recvQueue.enable();
+        {
+            lock_guard<mutex> stateLk(hndlStateMutex);
+            if (hndlThreadState != THREAD_STATE_HALTING) recvQueue.enable();
+        }
         n = recvQueue.numMessages();
         for (size_t i = 0; i < n; ++i) dispatchOneMessage(false);
     }
@@ -584,35 +603,59 @@ int zcm_blocking_t::flush(bool block)
 int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
 {
     if (sendQueue.getCapacity() != numMsgs) {
+        {
+            {
+                lock_guard<mutex> stateLk(sendStateMutex);
+                sendQueue.disable();
+            }
 
-        sendQueue.disable();
+            unique_lock<mutex> lk(sendOneMutex, defer_lock);
 
-        unique_lock<mutex> lk(sendOneMutex, defer_lock);
+            if (block) lk.lock();
+            else if (!lk.try_lock()) {
+                {
+                    lock_guard<mutex> stateLk(sendStateMutex);
+                    if (sendThreadState != THREAD_STATE_HALTING) sendQueue.enable();
+                }
+                sendPauseCond.notify_all();
+                return ZCM_EAGAIN;
+            }
 
-        if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            sendQueue.enable();
-            return ZCM_EAGAIN;
+            sendQueue.setCapacity(numMsgs);
+            {
+                lock_guard<mutex> stateLk(sendStateMutex);
+                if (sendThreadState != THREAD_STATE_HALTING) sendQueue.enable();
+            }
         }
-
-        sendQueue.setCapacity(numMsgs);
-        sendQueue.enable();
+        sendPauseCond.notify_all();
     }
 
     if (recvQueue.getCapacity() != numMsgs) {
+        {
+            {
+                lock_guard<mutex> stateLk(hndlStateMutex);
+                recvQueue.disable();
+            }
 
-        recvQueue.disable();
+            unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
-        unique_lock<mutex> lk(dispOneMutex, defer_lock);
+            if (block) lk.lock();
+            else if (!lk.try_lock()) {
+                {
+                    lock_guard<mutex> stateLk(hndlStateMutex);
+                    if (hndlThreadState != THREAD_STATE_HALTING) recvQueue.enable();
+                }
+                hndlPauseCond.notify_all();
+                return ZCM_EAGAIN;
+            }
 
-        if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            recvQueue.enable();
-            return ZCM_EAGAIN;
+            recvQueue.setCapacity(numMsgs);
+            {
+                lock_guard<mutex> stateLk(hndlStateMutex);
+                if (hndlThreadState != THREAD_STATE_HALTING) recvQueue.enable();
+            }
         }
-
-        recvQueue.setCapacity(numMsgs);
-        recvQueue.enable();
+        hndlPauseCond.notify_all();
     }
 
     return ZCM_EOK;
