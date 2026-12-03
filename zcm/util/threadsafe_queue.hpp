@@ -94,6 +94,17 @@ class ThreadsafeQueue
         return &elt;
     }
 
+    // Return the top element without blocking, even while disabled,
+    // or nullptr if the queue is currently empty.
+    Element* tryTop()
+    {
+        std::unique_lock<std::mutex> lk(mut);
+        if (!queue.hasMessage()) return nullptr;
+
+        Element& elt = queue.top();
+        return &elt;
+    }
+
     // Requires that hasMessage() == true
     void pop()
     {

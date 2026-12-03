@@ -26,3 +26,17 @@ jobs:
             -L build/zcm -Wl,-rpath,"$PWD/build/zcm" -lzcm -o build/flush_wakeup_test
       - name: Check sender and handler wakeups after flush and queue resize
         run: timeout 60 build/flush_wakeup_test
+      - name: Build and run flush wakeup regression under ThreadSanitizer
+        run: |
+          mkdir -p build/tsan
+          for f in zcm/zcm.c zcm/nonblocking.c zcm/eventlog.c zcm/transport_registrar.c; do
+            gcc -std=gnu99 -O1 -g -fsanitize=thread -pthread -Wall -Werror -Wno-unused-function \
+              -Wno-unused-local-typedefs -I . -c "$f" -o "build/tsan/$(basename "$f").o"
+          done
+          for f in zcm/blocking.cpp zcm/url.cpp zcm/util/topology.cpp zcm/util/debug.cpp zcm/json/jsoncpp.cpp; do
+            g++ -std=c++11 -O1 -g -fsanitize=thread -pthread -Wall -Werror -Wno-unused-function \
+              -Wno-deprecated-declarations -Wno-unused-local-typedefs -I . -c "$f" -o "build/tsan/$(basename "$f").o"
+          done
+          g++ -std=c++11 -O1 -g -fsanitize=thread -pthread -Wall -Werror -I . \
+            test/cpp/flush_wakeup_test.cpp build/tsan/*.o -o build/tsan/flush_wakeup_test
+          timeout 120 build/tsan/flush_wakeup_test
