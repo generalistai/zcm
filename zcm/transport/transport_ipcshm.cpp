@@ -1,3 +1,6 @@
+#include <atomic>
+#include <mutex>
+
 #include "zcm/transport.h"
 #include "zcm/transport_registrar.h"
 #include "zcm/transport_register.hpp"
@@ -12,6 +15,7 @@
 #include <cstring>
 #include <cinttypes>
 #include <cassert>
+#include <cerrno>
 #include <unistd.h>
 #include <stdarg.h>
 
@@ -66,6 +70,8 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
 {
     lf_bcast_t *bcast = nullptr;
     lf_bcast_sub_t sub[1] = {{}};
+    std::atomic<int> sub_state{0};
+    std::mutex sub_init_mutex;
 
     Msg *recv = nullptr;
 
@@ -125,7 +131,11 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
         msg_maxsz = LF_ALIGN_UP(msg_maxsz, msg_align);
 
         size_t region_size, region_align;
-        lf_bcast_footprint(queue_depth, msg_maxsz, msg_align, &region_size, &region_align);
+        if (!lf_bcast_footprint(queue_depth, msg_maxsz, msg_align, &region_size, &region_align)) {
+            *errmsg = sprintf_alloc("IPCSHM invalid parameters (depth=%zu must be a power of 2, mtu=%zu)",
+                                    queue_depth, msg_payload_sz);
+            return;
+        }
 
         size_t page_size = getpagesize();
         assert(LF_IS_POW2(page_size)); // Sanity or paranoia..
@@ -135,11 +145,47 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
         snprintf(region_path, sizeof(region_path), "/dev/shm/zcm/ipcshm/%s", region_name);
         region_path[PATH_MAX] = 0;
 
-        bool created = lf_shm_create(region_path, region_size);
-        ZCM_DEBUG("Shm region created: %s", created ? "true" : "false");
-
+        // Fast path: join an already-published, fully initialized region.
+        // Slow path: initialize a private temp file and publish it atomically via
+        // link(2) so concurrent openers never observe a zero-sized or half-init segment.
         int errcode = 0;
         mem = lf_shm_open(region_path, shm_open_flags, &shm_size, &errcode);
+        if (!mem && errcode == LF_SHM_ERR_OPEN) {
+            static uint64_t tmp_seq = 0;
+            uint64_t seq = __sync_fetch_and_add(&tmp_seq, 1);
+            const char *slash = strrchr(region_path, '/');
+            char *tmp_path = slash
+                ? sprintf_alloc("%.*s/.tmp.%s.%ld.%" PRIu64,
+                                (int)(slash - region_path), region_path,
+                                slash + 1, (long)getpid(), seq)
+                : sprintf_alloc(".tmp.%s.%ld.%" PRIu64,
+                                region_path, (long)getpid(), seq);
+
+            if (lf_shm_create(tmp_path, region_size)) {
+                size_t tmp_size = 0;
+                int tmp_err = 0;
+                void *tmp_mem = lf_shm_open(tmp_path, 0, &tmp_size, &tmp_err);
+                if (tmp_mem && tmp_size == region_size) {
+                    lf_bcast_t *tmp_bcast = lf_bcast_mem_init(tmp_mem, queue_depth, msg_maxsz, msg_align);
+                    if (tmp_bcast) {
+                        lf_bcast_mem_leave(tmp_bcast);
+                        // Ensure initialization stores are visible before publishing the link.
+                        __sync_synchronize();
+                        if (link(tmp_path, region_path) != 0 && errno != EEXIST) {
+                            ZCM_DEBUG("IPCSHM link failed: %s", strerror(errno));
+                        }
+                    }
+                    lf_shm_close(tmp_mem, tmp_size);
+                } else if (tmp_mem) {
+                    lf_shm_close(tmp_mem, tmp_size);
+                }
+                lf_shm_remove(tmp_path);
+            }
+            free(tmp_path);
+            errcode = 0;
+            mem = lf_shm_open(region_path, shm_open_flags, &shm_size, &errcode);
+        }
+
         if (!mem) {
             char *err;
             if (errcode == LF_SHM_ERR_MLOCK) {
@@ -172,11 +218,7 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
             return;
         }
 
-        if (created) {
-            bcast = lf_bcast_mem_init(mem, queue_depth, msg_maxsz, msg_align);
-        } else {
-            bcast = lf_bcast_mem_join(mem, queue_depth, msg_maxsz, msg_align);
-        }
+        bcast = lf_bcast_mem_join(mem, queue_depth, msg_maxsz, msg_align);
 
         if (!bcast) {
             ZCM_DEBUG("Failed to init or join shm region");
@@ -248,11 +290,26 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
 
     int recvmsg_enable(const char *channel, bool enable)
     {
+        // If this transport was opened earlier (e.g. publish-only before the first
+        // subscribe on a routed lane), snap the reader cursor to the current ring
+        // head when the first subscription attaches so pre-subscription traffic is
+        // not counted as dropped.
+        if (enable && sub_state.load(std::memory_order_acquire) == 0) {
+            std::lock_guard<std::mutex> lk(sub_init_mutex);
+            if (sub_state.load(std::memory_order_relaxed) == 0) {
+                lf_bcast_sub_init(sub, bcast);
+                sub_state.store(2, std::memory_order_release);
+            }
+        }
         return ZCM_EOK;
     }
 
     int recvmsg(zcm_msg_t *msg, int timeout_millis)
     {
+        if (sub_state.load(std::memory_order_acquire) != 2) {
+            std::lock_guard<std::mutex> lk(sub_init_mutex);
+            sub_state.store(2, std::memory_order_release);
+        }
         i64 timeout_nanos = (i64)timeout_millis * 1000000;
 
         // Try to get the next message in the queue

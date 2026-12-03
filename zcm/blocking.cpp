@@ -121,6 +121,7 @@ struct zcm_blocking
     zcm_sub_t* subscribe(const string& channel, zcm_msg_handler_t cb, void* usr, bool block);
     int unsubscribe(zcm_sub_t* sub, bool block);
     int flush(bool block);
+    void flushSend();
 
     int setQueueSize(uint32_t numMsgs, bool block);
     int queryDrops(uint64_t *out_drops);
@@ -540,25 +541,10 @@ int zcm_blocking_t::unsubscribe(zcm_sub_t* sub, bool block)
 
 int zcm_blocking_t::flush(bool block)
 {
-    size_t n;
-
-    {
-        sendQueue.disable();
-
-        unique_lock<mutex> lk(sendOneMutex, defer_lock);
-
-        if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            sendQueue.enable();
-            sendPauseCond.notify_all();
-            return ZCM_EAGAIN;
-        }
-
-        sendQueue.enable();
-        n = sendQueue.numMessages();
-        for (size_t i = 0; i < n; ++i) sendOneMessage(false);
-    }
-    sendPauseCond.notify_all();
+    // sendOneMutex only guards transport transmission (never user callbacks or
+    // language-binding locks like Python's GIL), so draining sendQueue directly
+    // cannot deadlock and avoids sendThread wakeup livelock in zcm_try_flush().
+    flushSend();
 
     {
         recvQueue.disable();
@@ -573,12 +559,24 @@ int zcm_blocking_t::flush(bool block)
         }
 
         recvQueue.enable();
-        n = recvQueue.numMessages();
+        size_t n = recvQueue.numMessages();
         for (size_t i = 0; i < n; ++i) dispatchOneMessage(false);
     }
     hndlPauseCond.notify_all();
 
     return ZCM_EOK;
+}
+
+void zcm_blocking_t::flushSend()
+{
+    {
+        sendQueue.disable();
+        unique_lock<mutex> lk(sendOneMutex);
+        sendQueue.enable();
+        size_t n = sendQueue.numMessages();
+        for (size_t i = 0; i < n; ++i) sendOneMessage(false);
+    }
+    sendPauseCond.notify_all();
 }
 
 int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
@@ -904,6 +902,11 @@ int zcm_blocking_unsubscribe(zcm_blocking_t* zcm, zcm_sub_t* sub)
 void zcm_blocking_flush(zcm_blocking_t* zcm)
 {
     zcm->flush(true);
+}
+
+void zcm_blocking_flush_send(zcm_blocking_t* zcm)
+{
+    zcm->flushSend();
 }
 
 void zcm_blocking_run(zcm_blocking_t* zcm)
