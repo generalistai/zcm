@@ -23,6 +23,7 @@ int zcm_blocking_unsubscribe(zcm_blocking_t* zcm, zcm_sub_t* sub);
 
 void zcm_blocking_flush(zcm_blocking_t* zcm);
 void zcm_blocking_flush_send(zcm_blocking_t* zcm);
+void zcm_blocking_set_recv_notify(zcm_blocking_t* zcm, void (*cb)(void*), void* usr);
 
 void zcm_blocking_run(zcm_blocking_t* zcm);
 void zcm_blocking_start(zcm_blocking_t* zcm);

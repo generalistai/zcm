@@ -122,6 +122,7 @@ struct zcm_blocking
     int unsubscribe(zcm_sub_t* sub, bool block);
     int flush(bool block);
     void flushSend();
+    void setRecvNotify(void (*cb)(void*), void* usr);
 
     int setQueueSize(uint32_t numMsgs, bool block);
     int queryDrops(uint64_t *out_drops);
@@ -150,6 +151,8 @@ struct zcm_blocking
     unordered_map<string, SubList> subs;
     unordered_map<string, SubList> subsRegex;
     size_t mtu;
+    void (*recvNotifyCb)(void*) = nullptr;
+    void* recvNotifyUsr = nullptr;
 
     mutex receivedTopologyMutex;
     zcm::TopologyMap receivedTopologyMap;
@@ -579,6 +582,12 @@ void zcm_blocking_t::flushSend()
     sendPauseCond.notify_all();
 }
 
+void zcm_blocking_t::setRecvNotify(void (*cb)(void*), void* usr)
+{
+    recvNotifyCb = cb;
+    recvNotifyUsr = usr;
+}
+
 int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
 {
     if (sendQueue.getCapacity() != numMsgs) {
@@ -688,6 +697,7 @@ void zcm_blocking_t::recvThreadFunc()
             //       into the queue, or the queue was disabled and you will quit out of
             //       this loop when you re-check the running condition
             recvQueue.push(recvBuffers, &msg);
+            if (recvNotifyCb) recvNotifyCb(recvNotifyUsr);
         }
     }
     unique_lock<mutex> lk(recvStateMutex);
@@ -907,6 +917,11 @@ void zcm_blocking_flush(zcm_blocking_t* zcm)
 void zcm_blocking_flush_send(zcm_blocking_t* zcm)
 {
     zcm->flushSend();
+}
+
+void zcm_blocking_set_recv_notify(zcm_blocking_t* zcm, void (*cb)(void*), void* usr)
+{
+    zcm->setRecvNotify(cb, usr);
 }
 
 void zcm_blocking_run(zcm_blocking_t* zcm)

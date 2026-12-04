@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -24,6 +25,12 @@
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" __attribute__((weak)) size_t zcm_ipcshm_expected_region_size(uint64_t mtu, uint64_t depth);
+#else
+extern "C" size_t zcm_ipcshm_expected_region_size(uint64_t mtu, uint64_t depth);
 #endif
 
 namespace {
@@ -143,7 +150,7 @@ struct LaneConfig {
     bool reliable_send = false;
     uint64_t mtu = 0;
     uint64_t depth = 0;
-    uint32_t min_queue_size = 256;
+    uint32_t min_queue_size = 16;
     std::vector<std::string> channels;
     std::vector<std::string> prefixes;
 };
@@ -167,7 +174,7 @@ static bool parseConfigFile(const std::string& path,
     }
 
     LaneConfig* cur = nullptr;
-    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string> seen, seen_channels, seen_prefixes;
     std::string raw;
     size_t line_no = 0;
     auto fail = [&](const std::string& msg) {
@@ -225,13 +232,15 @@ static bool parseConfigFile(const std::string& path,
             if (!parseU64(val, &cur->depth) || !isPow2(cur->depth)) return fail("depth must be a power of 2");
         } else if (key == "queue_size") {
             uint64_t q = 0;
-            if (!parseU64(val, &q) || q == 0 || q > 1000000) return fail("invalid queue_size");
+            if (!parseU64(val, &q) || q < 2 || q > 1000000) return fail("queue_size must be in [2, 1000000]");
             cur->min_queue_size = static_cast<uint32_t>(q);
         } else if (key == "match_channel") {
             if (val.empty()) return fail("empty match_channel");
+            if (!seen_channels.insert(val).second) return fail("duplicate match_channel '" + val + "'");
             cur->channels.push_back(val);
         } else if (key == "match_prefix") {
             if (val.empty()) return fail("empty match_prefix");
+            if (!seen_prefixes.insert(val).second) return fail("duplicate match_prefix '" + val + "'");
             cur->prefixes.push_back(val);
         } else {
             return fail("unknown lane key '" + key + "'");
@@ -269,7 +278,7 @@ struct zcm_routed {
         std::string url;
         zcm_t* zcm = nullptr;
         std::atomic<zcm_t*> fast_zcm{nullptr};
-        bool receiving = false;
+        std::atomic<bool> receiving{false};
         bool started = false;
         std::atomic<bool> has_activity{false};
         std::atomic<bool> sender_started{false};
@@ -319,18 +328,35 @@ struct zcm_routed {
 
     std::mutex lanes_mutex;
     bool started = false;
-    bool paused = false;
+    std::atomic<bool> paused{false};
     uint32_t user_queue_size = 0;
     std::unordered_set<RoutedSub*> active_subs;
     std::vector<RoutedSub*> orphan_subs;
+    std::atomic<uint64_t> flush_done_mask{0};
 #ifdef __linux__
     bool has_start_affinity = false;
     cpu_set_t start_affinity{};
 #endif
 
-    std::mutex run_mutex;
-    std::condition_variable run_cv;
-    bool running = false;
+    std::mutex handle_mutex;
+    std::condition_variable handle_cv;
+    uint64_t handle_seq = 0;
+    bool handle_stopping = false;
+    size_t handle_cursor = 0;
+
+    void notifyRecv()
+    {
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            ++handle_seq;
+        }
+        handle_cv.notify_all();
+    }
+
+    static void onLaneRecvNotify(void* usr)
+    {
+        static_cast<zcm_routed*>(usr)->notifyRecv();
+    }
 
     bool isBarrierChannel(const char* ch) const
     {
@@ -359,18 +385,22 @@ struct zcm_routed {
             char* err = nullptr;
             int rc = zcm_try_create(&lane.zcm, lane.url.c_str(), &err);
             if (rc != ZCM_EOK || !lane.zcm) {
-                ZCM_DEBUG("zcm_routed: failed to open lane '%s' (%s): %s",
-                          lane.cfg.name.c_str(), lane.url.c_str(), err ? err : zcm_strerrno(rc));
+                // Match stock zcm_create() loud abort on fatal ipcshm errors (e.g.
+                // mlock ENOMEM or recreated stale ring) so callers never spin silently.
+                std::fprintf(stderr, "zcm_routed: fatal: failed to open lane '%s' (%s): %s\n",
+                             lane.cfg.name.c_str(), lane.url.c_str(),
+                             err ? err : zcm_strerrno(rc));
                 std::free(err);
-                lane.zcm = nullptr;
-                return nullptr;
+                std::abort();
             }
+            zcm_blocking_set_recv_notify(static_cast<zcm_blocking_t*>(lane.zcm->impl),
+                                         &onLaneRecvNotify, this);
             zcm_set_queue_size(lane.zcm, std::max(user_queue_size, lane.cfg.min_queue_size));
-            if (paused) zcm_pause(lane.zcm);
+            if (paused.load(std::memory_order_acquire)) zcm_pause(lane.zcm);
             lane.fast_zcm.store(lane.zcm, std::memory_order_release);
         }
         if (for_recv) {
-            lane.receiving = true;
+            lane.receiving.store(true, std::memory_order_release);
             if (started && !lane.started) {
 #ifdef __linux__
                 ScopedStartAffinity guard(has_start_affinity, start_affinity);
@@ -565,24 +595,40 @@ struct zcm_routed {
             rsub->subscribed_mask |= (uint64_t(1) << idx);
         }
 
-        for (LaneBinding& b : rsub->bindings) {
-            zcm_sub_t* sub = blocking
-                ? zcm_subscribe(b.lane_zcm, channel, &onLaneMessage, &b)
-                : zcm_try_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
-            if (!sub) {
-                rsub->cancelled.store(true, std::memory_order_release);
-                if (tryUnsubscribeBindings(rsub.get(), blocking) == ZCM_EAGAIN) {
-                    orphan_subs.push_back(rsub.release());
+        if (blocking) {
+            // Release lanes_mutex before calling blocking zcm_subscribe() so an
+            // active callback that lazily publishes to another lane cannot deadlock.
+            lk.unlock();
+            for (LaneBinding& b : rsub->bindings) {
+                zcm_sub_t* sub = zcm_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
+                if (!sub) {
+                    rsub->cancelled.store(true, std::memory_order_release);
+                    tryUnsubscribeBindings(rsub.get(), true);
+                    return nullptr;
                 }
-                return nullptr;
+                b.lane_sub = sub;
             }
-            b.lane_sub = sub;
+            lk.lock();
+        } else {
+            for (LaneBinding& b : rsub->bindings) {
+                zcm_sub_t* sub = zcm_try_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
+                if (!sub) {
+                    rsub->cancelled.store(true, std::memory_order_release);
+                    if (tryUnsubscribeBindings(rsub.get(), false) == ZCM_EAGAIN) {
+                        orphan_subs.push_back(rsub.release());
+                    }
+                    return nullptr;
+                }
+                b.lane_sub = sub;
+            }
         }
 
         for (const LaneBinding& b : rsub->bindings) ensureLaneLocked(b.lane_idx, true);
 
         RoutedSub* raw = rsub.release();
         active_subs.insert(raw);
+        lk.unlock();
+        notifyRecv();
         return &raw->base;
     }
 
@@ -613,6 +659,10 @@ struct zcm_routed {
 
     void start()
     {
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            handle_stopping = false;
+        }
         std::lock_guard<std::mutex> lk(lanes_mutex);
 #ifdef __linux__
         if (pthread_getaffinity_np(pthread_self(), sizeof(start_affinity), &start_affinity) == 0) {
@@ -623,7 +673,7 @@ struct zcm_routed {
         for (size_t i = 0; i < lanes.size(); ++i) {
             Lane& lane = *lanes[i];
             if (lane.cfg.preopen && !lane.zcm) ensureLaneLocked(i, false);
-            if (lane.zcm && lane.receiving && !lane.started) {
+            if (lane.zcm && lane.receiving.load(std::memory_order_acquire) && !lane.started) {
                 zcm_start(lane.zcm);
                 lane.started = true;
                 lane.has_activity.store(true, std::memory_order_release);
@@ -633,14 +683,34 @@ struct zcm_routed {
 
     void run()
     {
-        { std::lock_guard<std::mutex> rlk(run_mutex); running = true; }
-        start();
-        std::unique_lock<std::mutex> rlk(run_mutex);
-        run_cv.wait(rlk, [this]() { return !running; });
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            handle_stopping = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(lanes_mutex);
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                if (lanes[i]->cfg.preopen && !lanes[i]->zcm) ensureLaneLocked(i, false);
+            }
+        }
+        // Dispatch on the calling thread across all receiving lanes, matching
+        // stock zcm_run() (so Python ZCM.run() works while holding the GIL).
+        while (true) {
+            if (handle() == ZCM_EAGAIN) {
+                std::lock_guard<std::mutex> hlk(handle_mutex);
+                if (handle_stopping) break;
+            }
+        }
     }
 
     int stop(bool blocking)
     {
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            handle_stopping = true;
+        }
+        handle_cv.notify_all();
+
         std::vector<zcm_t*> to_stop;
         {
             std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
@@ -665,46 +735,63 @@ struct zcm_routed {
             started = false;
         }
         for (zcm_t* lz : to_stop) zcm_stop(lz);
-        { std::lock_guard<std::mutex> rlk(run_mutex); running = false; }
-        run_cv.notify_all();
         return ZCM_EOK;
     }
 
     void pause()
     {
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            paused.store(true, std::memory_order_release);
+        }
         std::lock_guard<std::mutex> lk(lanes_mutex);
-        paused = true;
         for (auto& lp : lanes) if (lp->zcm) zcm_pause(lp->zcm);
     }
 
     void resume()
     {
+        {
+            std::lock_guard<std::mutex> hlk(handle_mutex);
+            paused.store(false, std::memory_order_release);
+        }
+        handle_cv.notify_all();
         std::lock_guard<std::mutex> lk(lanes_mutex);
-        paused = false;
         for (auto& lp : lanes) if (lp->zcm) zcm_resume(lp->zcm);
     }
 
     int flush(bool blocking)
     {
-        std::vector<std::pair<zcm_t*, bool>> active;
+        struct ActiveLane { size_t idx; zcm_t* zcm; bool receiving; };
+        std::vector<ActiveLane> active;
         {
             std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
             if (blocking) lk.lock();
             else if (!lk.try_lock()) return ZCM_EAGAIN;
-            for (auto& lp : lanes) {
-                if (lp->zcm) active.emplace_back(lp->zcm, lp->receiving);
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                if (lanes[i]->zcm) {
+                    active.push_back(ActiveLane{
+                        i, lanes[i]->zcm, lanes[i]->receiving.load(std::memory_order_acquire)});
+                }
             }
         }
-        for (const auto& entry : active) {
+        uint64_t done = blocking ? 0 : flush_done_mask.load(std::memory_order_acquire);
+        for (const ActiveLane& entry : active) {
+            uint64_t bit = uint64_t(1) << entry.idx;
+            if (!blocking && (done & bit)) continue;
             if (blocking) {
-                zcm_flush(entry.first);
-            } else if (!entry.second) {
-                zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(entry.first->impl));
+                zcm_flush(entry.zcm);
+            } else if (!entry.receiving) {
+                zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(entry.zcm->impl));
             } else {
-                int rc = zcm_try_flush(entry.first);
-                if (rc != ZCM_EOK) return rc;
+                int rc = zcm_try_flush(entry.zcm);
+                if (rc != ZCM_EOK) {
+                    flush_done_mask.store(done, std::memory_order_release);
+                    return rc;
+                }
             }
+            done |= bit;
         }
+        if (!blocking) flush_done_mask.store(0, std::memory_order_release);
         return ZCM_EOK;
     }
 
@@ -731,40 +818,70 @@ struct zcm_routed {
         return ZCM_EOK;
     }
 
-    std::vector<zcm_t*> receivingLanes()
+    // Lock-free snapshot of opened receiving lanes (safe from callbacks).
+    std::vector<Lane*> receivingLanes()
     {
-        std::vector<zcm_t*> out;
-        std::lock_guard<std::mutex> lk(lanes_mutex);
-        for (auto& lp : lanes) if (lp->zcm && lp->receiving) out.push_back(lp->zcm);
+        std::vector<Lane*> out;
+        for (auto& lp : lanes) {
+            if (lp->fast_zcm.load(std::memory_order_acquire) &&
+                lp->receiving.load(std::memory_order_acquire)) {
+                out.push_back(lp.get());
+            }
+        }
         return out;
-    }
-
-    int handle()
-    {
-        auto receivers = receivingLanes();
-        if (receivers.empty()) return ZCM_EAGAIN;
-        if (receivers.size() > 1) return ZCM_EUNIMPL;
-        return zcm_handle(receivers[0]);
     }
 
     int handleNonblock()
     {
+        auto receivers = receivingLanes();
+        if (receivers.empty()) return ZCM_EAGAIN;
+        size_t n = receivers.size();
+        size_t start_idx = handle_cursor % n;
         int best = ZCM_EAGAIN;
-        for (zcm_t* lz : receivingLanes()) {
+        for (size_t i = 0; i < n; ++i) {
+            Lane* lane = receivers[(start_idx + i) % n];
+            zcm_t* lz = lane->fast_zcm.load(std::memory_order_acquire);
+            lane->has_activity.store(true, std::memory_order_release);
             int rc = zcm_handle_nonblock(lz);
-            if (rc == ZCM_EOK) best = ZCM_EOK;
-            else if (rc != ZCM_EAGAIN && best != ZCM_EOK) best = rc;
+            if (rc == ZCM_EOK) {
+                handle_cursor = (start_idx + i + 1) % n;
+                return ZCM_EOK;
+            }
+            if (rc != ZCM_EAGAIN && best == ZCM_EAGAIN) best = rc;
         }
         return best;
+    }
+
+    int handle()
+    {
+        while (true) {
+            uint64_t seq = 0;
+            {
+                std::unique_lock<std::mutex> hlk(handle_mutex);
+                if (handle_stopping) return ZCM_EAGAIN;
+                if (paused.load(std::memory_order_acquire)) {
+                    handle_cv.wait(hlk, [this]() {
+                        return !paused.load(std::memory_order_acquire) || handle_stopping;
+                    });
+                    if (handle_stopping) return ZCM_EAGAIN;
+                }
+                seq = handle_seq;
+            }
+            int rc = handleNonblock();
+            if (rc != ZCM_EAGAIN) return rc;
+            std::unique_lock<std::mutex> hlk(handle_mutex);
+            handle_cv.wait(hlk, [this, seq]() { return handle_seq != seq || handle_stopping; });
+            if (handle_stopping) return ZCM_EAGAIN;
+        }
     }
 
     int queryDrops(uint64_t* out_drops)
     {
         if (!out_drops) return ZCM_EINVALID;
         uint64_t total = 0;
-        for (zcm_t* lz : receivingLanes()) {
+        for (Lane* lane : receivingLanes()) {
             uint64_t d = 0;
-            int rc = zcm_query_drops(lz, &d);
+            int rc = zcm_query_drops(lane->fast_zcm.load(std::memory_order_acquire), &d);
             if (rc != ZCM_EOK) return rc;
             total += d;
         }
@@ -840,6 +957,37 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
         return ZCM_EINVALID;
     }
 
+    // Warn if an unrouted plain ring exists for the same base name (helps catch
+    // mixed routed / unrouted peers before they silently partition).
+    {
+        struct stat st{};
+        std::string plain_path = "/dev/shm/zcm/ipcshm/" + base_ring;
+        if (stat(plain_path.c_str(), &st) == 0) {
+            std::fprintf(stderr,
+                         "zcm_routed: warning: plain ipcshm ring '%s' exists alongside routed "
+                         "bus_config; unrouted peers will not communicate with routed lanes\n",
+                         plain_path.c_str());
+        }
+    }
+
+    // Fail loudly at create time if any existing lane ring has stale geometry
+    // (without eagerly mapping/mlocking lanes this process may never touch).
+    for (const LaneConfig& lc : cfg.lanes) {
+        std::string lane_path = "/dev/shm/zcm/ipcshm/" + base_ring + "_" + lc.name;
+        struct stat st{};
+        if (stat(lane_path.c_str(), &st) == 0 && zcm_ipcshm_expected_region_size) {
+            size_t expected = zcm_ipcshm_expected_region_size(lc.mtu, lc.depth);
+            if (expected == 0 || static_cast<size_t>(st.st_size) != expected) {
+                std::ostringstream oss;
+                oss << "IPCSHM lane '" << lc.name << "' size mismatch for '" << lane_path
+                    << "': expected " << expected << ", got " << st.st_size
+                    << " (remove stale ring with 'rm " << lane_path << "')";
+                setErrmsg(opt_errmsg, oss.str());
+                return ZCM_ECONNECT;
+            }
+        }
+    }
+
     std::unique_ptr<zcm_routed> impl(new zcm_routed());
     impl->parent_zcm = z;
     impl->default_lane = cfg.default_lane;
@@ -851,7 +999,8 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
         lane->cfg = std::move(cfg.lanes[i]);
         std::ostringstream oss;
         oss << "ipcshm://" << base_ring << "_" << lane->cfg.name
-            << "?mtu=" << lane->cfg.mtu << "&depth=" << lane->cfg.depth << "&mlock=" << mlock_str;
+            << "?mtu=" << lane->cfg.mtu << "&depth=" << lane->cfg.depth
+            << "&mlock=" << mlock_str << "&lazy_sub_init=1";
         lane->url = oss.str();
 
         for (const std::string& ch : lane->cfg.channels) impl->exact_routes[ch.c_str()] = i;

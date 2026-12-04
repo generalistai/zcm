@@ -16,6 +16,7 @@
 #include <cinttypes>
 #include <cassert>
 #include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #include <stdarg.h>
 
@@ -66,10 +67,34 @@ static inline char *sprintf_alloc(const char *fmt, ...)
     return buf;
 }
 
+static inline uint64_t ipcshm_random_nonce(void)
+{
+    uint64_t r = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, &r, sizeof(r));
+        close(fd);
+        if (n == (ssize_t)sizeof(r)) return r;
+    }
+    return (uint64_t)TimeUtil::utime() ^ ((uint64_t)(uintptr_t)&r << 12) ^ (uint64_t)getpid();
+}
+
+extern "C" size_t zcm_ipcshm_expected_region_size(uint64_t mtu, uint64_t depth)
+{
+    size_t msg_maxsz = LF_ALIGN_UP(sizeof(Msg) + (size_t)mtu, alignof(Msg));
+    size_t region_size = 0, region_align = 0;
+    if (!lf_bcast_footprint((size_t)depth, msg_maxsz, alignof(Msg), &region_size, &region_align)) {
+        return 0;
+    }
+    size_t page_size = (size_t)getpagesize();
+    return LF_ALIGN_UP(region_size, page_size);
+}
+
 struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
 {
     lf_bcast_t *bcast = nullptr;
     lf_bcast_sub_t sub[1] = {{}};
+    bool lazy_sub_init = false;
     std::atomic<int> sub_state{0};
     std::mutex sub_init_mutex;
 
@@ -124,6 +149,11 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
                     }
                 }
             }
+            if (0 == strcmp(opts->name[i], "lazy_sub_init")) {
+                if (parse_u64(opts->value[i], &tmp) && tmp != 0) {
+                    lazy_sub_init = true;
+                }
+            }
         }
 
         // Create or join the shm region
@@ -153,13 +183,14 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
         if (!mem && errcode == LF_SHM_ERR_OPEN) {
             static uint64_t tmp_seq = 0;
             uint64_t seq = __sync_fetch_and_add(&tmp_seq, 1);
+            uint64_t nonce = ipcshm_random_nonce();
             const char *slash = strrchr(region_path, '/');
             char *tmp_path = slash
-                ? sprintf_alloc("%.*s/.tmp.%s.%ld.%" PRIu64,
+                ? sprintf_alloc("%.*s/.tmp.%s.%ld.%" PRIu64 ".%016" PRIx64,
                                 (int)(slash - region_path), region_path,
-                                slash + 1, (long)getpid(), seq)
-                : sprintf_alloc(".tmp.%s.%ld.%" PRIu64,
-                                region_path, (long)getpid(), seq);
+                                slash + 1, (long)getpid(), seq, nonce)
+                : sprintf_alloc(".tmp.%s.%ld.%" PRIu64 ".%016" PRIx64,
+                                region_path, (long)getpid(), seq, nonce);
 
             if (lf_shm_create(tmp_path, region_size)) {
                 size_t tmp_size = 0;
@@ -214,6 +245,7 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
                                       region_name, region_size, shm_size, region_path);
             ZCM_DEBUG("%s", err);
             lf_shm_close(mem, shm_size);
+            mem = nullptr;
             *errmsg = err;
             return;
         }
@@ -223,6 +255,7 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
         if (!bcast) {
             ZCM_DEBUG("Failed to init or join shm region");
             lf_shm_close(mem, shm_size);
+            mem = nullptr;
             return;
         }
 
@@ -235,7 +268,8 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
             ZCM_DEBUG("Failed allocate recvbuf");
             lf_bcast_mem_leave(bcast);
             lf_shm_close(mem, shm_size);
-            bcast = NULL;
+            bcast = nullptr;
+            mem = nullptr;
             return;
         }
 
@@ -290,11 +324,11 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
 
     int recvmsg_enable(const char *channel, bool enable)
     {
-        // If this transport was opened earlier (e.g. publish-only before the first
-        // subscribe on a routed lane), snap the reader cursor to the current ring
-        // head when the first subscription attaches so pre-subscription traffic is
-        // not counted as dropped.
-        if (enable && sub_state.load(std::memory_order_acquire) == 0) {
+        // When opted in by zcm_routed (lazy_sub_init=1), snap the reader cursor
+        // to the current ring head on the first subscription so traffic published
+        // while the lane was publish-only is not counted as dropped. Plain URLs
+        // keep exact base behavior.
+        if (lazy_sub_init && enable && sub_state.load(std::memory_order_acquire) == 0) {
             std::lock_guard<std::mutex> lk(sub_init_mutex);
             if (sub_state.load(std::memory_order_relaxed) == 0) {
                 lf_bcast_sub_init(sub, bcast);
@@ -306,7 +340,7 @@ struct ZCM_TRANS_CLASSNAME : public zcm_trans_t
 
     int recvmsg(zcm_msg_t *msg, int timeout_millis)
     {
-        if (sub_state.load(std::memory_order_acquire) != 2) {
+        if (lazy_sub_init && sub_state.load(std::memory_order_acquire) != 2) {
             std::lock_guard<std::mutex> lk(sub_init_mutex);
             sub_state.store(2, std::memory_order_release);
         }
