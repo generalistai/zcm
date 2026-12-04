@@ -27,3 +27,8 @@ jobs:
             -Wl,-rpath,"$PWD/build/zcm:$PWD/build/tools/cpp/util" \
             -lzcm -lzcm_tools_util -lelf -ldl -o build/logger_cycle_test
           timeout 10 build/logger_cycle_test "$RUNNER_TEMP/cycle"
+      - name: Check routed multi-lane ipcshm
+        run: |
+          g++ -std=c++11 -O2 -Wall -Wextra -Werror -pthread -I . test/cpp/routed_ipcshm_test.cpp \
+            -L build/zcm -Wl,-rpath,"$PWD/build/zcm" -lzcm -o build/routed_ipcshm_test
+          timeout 30 build/routed_ipcshm_test
