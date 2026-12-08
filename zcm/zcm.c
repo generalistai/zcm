@@ -17,6 +17,7 @@
 #include <string.h>
 
 # include "zcm/blocking.h"
+# include "zcm/routed.h"
 # include "zcm/transport_registrar.h"
 # include "zcm/util/debug.h"
 #else
@@ -104,6 +105,25 @@ int zcm_init(zcm_t* zcm, const char* url, char **opt_errmsg)
     const char* protocol = zcm_url_protocol(u);
 
     int ret = ZCM_ECONNECT;
+    if (strcmp(protocol, "ipcshm") == 0) {
+        zcm_url_opts_t* opts = zcm_url_opts(u);
+        size_t i;
+        int has_bus_config = 0;
+        for (i = 0; i < opts->numopts; ++i) {
+            if (opts->name[i] && strcmp(opts->name[i], "bus_config") == 0) {
+                has_bus_config = 1;
+                break;
+            }
+        }
+        if (has_bus_config) {
+            zcm->type = ZCM_ROUTED;
+            ret = zcm_routed_try_create((zcm_routed_t**) &zcm->impl, zcm, u, opt_errmsg);
+            if (ret != ZCM_EOK) zcm->impl = NULL;
+            zcm_url_destroy(u);
+            return ret;
+        }
+    }
+
     zcm_trans_create_func* creator = zcm_transport_find(protocol);
     if (creator) {
         zcm_trans_t* trans = creator(u, opt_errmsg);
@@ -144,6 +164,11 @@ int zcm_init_from_trans(zcm_t* zcm, zcm_trans_t* zt)
             zcm->type = ZCM_NONBLOCKING;
             ret = zcm_nonblocking_try_create((zcm_nonblocking_t**) &zcm->impl, zcm, zt);
             break;
+#ifndef ZCM_EMBEDDED
+        case ZCM_ROUTED:
+            zcm->impl = NULL;
+            return ZCM_EINVALID;
+#endif
     }
 
     /* Just a safeguard in case impl is accidentally not
@@ -161,6 +186,7 @@ void zcm_cleanup(zcm_t* zcm)
     switch (zcm->type) {
         case ZCM_BLOCKING:    zcm_blocking_destroy(zcm->impl);    return;
         case ZCM_NONBLOCKING: zcm_nonblocking_destroy(zcm->impl); return;
+        case ZCM_ROUTED:      zcm_routed_destroy(zcm->impl);      return;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -192,6 +218,9 @@ int zcm_publish(zcm_t* zcm, const char* channel, const uint8_t* data, uint32_t l
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_publish(zcm->impl, channel, data, len);
             break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_publish(zcm->impl, channel, data, len);
+            break;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -206,6 +235,7 @@ void zcm_flush(zcm_t* zcm)
     switch (zcm->type) {
         case ZCM_BLOCKING:    zcm_blocking_flush(zcm->impl);    break;
         case ZCM_NONBLOCKING: zcm_nonblocking_flush(zcm->impl); break;
+        case ZCM_ROUTED:      zcm_routed_flush(zcm->impl);      break;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -223,6 +253,9 @@ zcm_sub_t* zcm_subscribe(zcm_t* zcm, const char* channel, zcm_msg_handler_t cb, 
             break;
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_subscribe(zcm->impl, channel, cb, usr);
+            break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_subscribe(zcm->impl, channel, cb, usr);
             break;
     }
 #else
@@ -243,6 +276,9 @@ int zcm_unsubscribe(zcm_t* zcm, zcm_sub_t* sub)
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_unsubscribe(zcm->impl, sub);
             break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_unsubscribe(zcm->impl, sub);
+            break;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -254,6 +290,7 @@ int zcm_unsubscribe(zcm_t* zcm, zcm_sub_t* sub)
 #ifndef ZCM_EMBEDDED
 void zcm_start(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_start(zcm->impl); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_start(zcm->impl);
 }
@@ -262,6 +299,7 @@ void zcm_start(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 void zcm_stop(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_stop(zcm->impl); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_stop(zcm->impl);
 }
@@ -270,6 +308,7 @@ void zcm_stop(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 void zcm_run(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_run(zcm->impl); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_run(zcm->impl);
 }
@@ -278,6 +317,7 @@ void zcm_run(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 void zcm_pause(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_pause(zcm->impl); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_pause(zcm->impl);
 }
@@ -286,6 +326,7 @@ void zcm_pause(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 void zcm_resume(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_resume(zcm->impl); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_resume(zcm->impl);
 }
@@ -294,6 +335,7 @@ void zcm_resume(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 int zcm_handle(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) return zcm_routed_handle(zcm->impl);
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_handle(zcm->impl);
 }
@@ -302,6 +344,7 @@ int zcm_handle(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 void zcm_set_queue_size(zcm_t* zcm, uint32_t numMsgs)
 {
+    if (zcm->type == ZCM_ROUTED) { zcm_routed_set_queue_size(zcm->impl, numMsgs); return; }
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_set_queue_size(zcm->impl, numMsgs);
 }
@@ -313,6 +356,7 @@ int zcm_write_topology(zcm_t* zcm, const char* name)
     switch (zcm->type) {
         case ZCM_BLOCKING:    return zcm_blocking_write_topology(zcm->impl, name);
         case ZCM_NONBLOCKING: return zcm_nonblocking_write_topology(zcm->impl, name);
+        case ZCM_ROUTED:      return zcm_routed_write_topology(zcm->impl, name);
     }
     ZCM_ASSERT(0 && "Not possible");
     return ZCM_EUNKNOWN;
@@ -329,6 +373,9 @@ int zcm_handle_nonblock(zcm_t* zcm)
             break;
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_handle_nonblock(zcm->impl);
+            break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_handle_nonblock(zcm->impl);
             break;
     }
 #else
@@ -348,6 +395,9 @@ int zcm_query_drops(zcm_t *zcm, uint64_t *out_drops)
             break;
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_query_drops(zcm->impl, out_drops);
+            break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_query_drops(zcm->impl, out_drops);
             break;
     }
 #else
@@ -372,6 +422,9 @@ zcm_sub_t* zcm_try_subscribe(zcm_t* zcm, const char* channel, zcm_msg_handler_t 
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_subscribe(zcm->impl, channel, cb, usr);
             break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_try_subscribe(zcm->impl, channel, cb, usr);
+            break;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -390,6 +443,9 @@ int zcm_try_unsubscribe(zcm_t* zcm, zcm_sub_t* sub)
             break;
         case ZCM_NONBLOCKING:
             ret = zcm_nonblocking_unsubscribe(zcm->impl, sub);
+            break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_try_unsubscribe(zcm->impl, sub);
             break;
     }
 #else
@@ -411,6 +467,9 @@ int zcm_try_flush(zcm_t* zcm)
             zcm_nonblocking_flush(zcm->impl);
             ret = ZCM_EOK;
             break;
+        case ZCM_ROUTED:
+            ret = zcm_routed_try_flush(zcm->impl);
+            break;
     }
 #else
     ZCM_ASSERT(zcm->type == ZCM_NONBLOCKING);
@@ -423,6 +482,7 @@ int zcm_try_flush(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 int zcm_try_stop(zcm_t* zcm)
 {
+    if (zcm->type == ZCM_ROUTED) return zcm_routed_try_stop(zcm->impl);
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_try_stop(zcm->impl);
 }
@@ -431,6 +491,7 @@ int zcm_try_stop(zcm_t* zcm)
 #ifndef ZCM_EMBEDDED
 int  zcm_try_set_queue_size(zcm_t* zcm, uint32_t numMsgs)
 {
+    if (zcm->type == ZCM_ROUTED) return zcm_routed_try_set_queue_size(zcm->impl, numMsgs);
     ZCM_ASSERT(zcm->type == ZCM_BLOCKING);
     return zcm_blocking_try_set_queue_size(zcm->impl, numMsgs);
 }

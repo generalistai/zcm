@@ -29,6 +29,9 @@ extern "C" {
 enum zcm_type {
     ZCM_BLOCKING,
     ZCM_NONBLOCKING
+#ifndef ZCM_EMBEDDED
+    , ZCM_ROUTED
+#endif
 };
 
 #define ZCM_RETURN_CODES \
