@@ -281,6 +281,7 @@ struct zcm_routed {
         std::atomic<bool> receiving{false};
         bool started = false;
         std::atomic<bool> has_activity{false};
+        std::atomic<bool> has_published{false};
         std::atomic<bool> sender_started{false};
         std::mutex send_mutex;
     };
@@ -486,6 +487,7 @@ struct zcm_routed {
             lz = ensureLaneLocked(idx, false);
             if (!lz) return ZCM_ECONNECT;
             lane.has_activity.store(true, std::memory_order_release);
+            lane.has_published.store(true, std::memory_order_release);
 #ifdef __linux__
             if (has_start_affinity && !lane.sender_started.load(std::memory_order_acquire)) {
                 apply_start_aff = true;
@@ -768,20 +770,21 @@ struct zcm_routed {
             if (blocking) lk.lock();
             else if (!lk.try_lock()) return ZCM_EAGAIN;
             for (size_t i = 0; i < lanes.size(); ++i) {
-                if (lanes[i]->zcm) {
-                    active.push_back(ActiveLane{
-                        i, lanes[i]->zcm, lanes[i]->receiving.load(std::memory_order_acquire)});
-                }
+                if (!lanes[i]->zcm) continue;
+                bool receiving = lanes[i]->receiving.load(std::memory_order_acquire);
+                bool published = lanes[i]->has_published.load(std::memory_order_acquire);
+                if (!receiving && !published) continue;
+                active.push_back(ActiveLane{i, lanes[i]->zcm, receiving});
             }
         }
         uint64_t done = blocking ? 0 : flush_done_mask.load(std::memory_order_acquire);
         for (const ActiveLane& entry : active) {
             uint64_t bit = uint64_t(1) << entry.idx;
             if (!blocking && (done & bit)) continue;
-            if (blocking) {
-                zcm_flush(entry.zcm);
-            } else if (!entry.receiving) {
+            if (!entry.receiving) {
                 zcm_blocking_flush_send(static_cast<zcm_blocking_t*>(entry.zcm->impl));
+            } else if (blocking) {
+                zcm_flush(entry.zcm);
             } else {
                 int rc = zcm_try_flush(entry.zcm);
                 if (rc != ZCM_EOK) {

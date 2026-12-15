@@ -29,10 +29,10 @@ class Queue
     }
 
   public:
-    Queue(size_t capacity) : capacity(capacity)
+    Queue(size_t capacity) : capacity(capacity < 2 ? 2 : capacity)
     {
         // We are avoiding initializing the structs here
-        queue = (Element*) new uint8_t[capacity * sizeof(Element)];
+        queue = (Element*) new uint8_t[this->capacity * sizeof(Element)];
         ZCM_ASSERT(queue);
     }
 
@@ -50,16 +50,20 @@ class Queue
 
     void setCapacity(size_t capacity)
     {
+        // Ring buffer keeps one sentinel slot, so capacity must be at least 2.
+        if (capacity < 2) capacity = 2;
         uint8_t* newQueue = new uint8_t[capacity * sizeof(Element)];
         ZCM_ASSERT(newQueue);
 
+        const size_t maxElements = capacity - 1;
         size_t newBack = 0;
-        while (hasMessage() && newBack < capacity) {
-            uint8_t* msg = (uint8_t*) &top();
-            std::uninitialized_copy_n(msg, sizeof(Element), newQueue + newBack * sizeof(Element));
-            front = incIdx(front);
+        while (hasMessage() && newBack < maxElements) {
+            new (newQueue + newBack * sizeof(Element)) Element(std::move(top()));
+            pop();
             ++newBack;
         }
+        // Destroy any excess elements truncated by shrinking so leases are released.
+        while (hasMessage()) pop();
 
         delete[] ((uint8_t*) queue);
         queue = (Element*) newQueue;
