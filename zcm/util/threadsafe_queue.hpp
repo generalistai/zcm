@@ -32,8 +32,9 @@ class ThreadsafeQueue
     void setCapacity(size_t capacity)
     {
         std::unique_lock<std::mutex> lk(mut);
+        const bool grew = capacity > queue.getCapacity();
         queue.setCapacity(capacity);
-        cond.notify_all();
+        if (grew) cond.notify_all();
     }
 
     bool hasFreeSpace()

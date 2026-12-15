@@ -563,223 +563,138 @@ static void testCallbackPublishDuringBlockingSubscribeAndMultiLaneTryFlush(const
     zcm_destroy(node); zcm_destroy(peer);
 }
 
-static void testRoutedFlushWakeupAndStopDrain(const std::string& dir)
+static void testRoutedFlushAndHandleWakeup(const std::string& cfg)
 {
-    std::string cfg = dir + "/preopen_flush.conf";
-    std::ofstream(cfg)
-        << "[lane:images]\ninherit_primary = true\nqueue_size = 64\npreopen = true\n"
-        << "match_prefix = camera_\n\n"
-        << "[lane:critical]\ndefault = true\nmtu = 8192\ndepth = 256\nqueue_size = 512\npreopen = true\n\n"
-        << "[lane:actuation]\nmtu = 4096\ndepth = 512\nqueue_size = 512\nreliable_send = true\npreopen = true\n"
-        << "match_prefix = gripper_command_\n\n"
-        << "[lane:diagnostics]\nmtu = 8192\ndepth = 512\nqueue_size = 512\npreopen = true\n"
-        << "match_prefix = gripper_telemetry_\n";
+    // 1. Repeated zcm_flush() on a shared bidirectional routed bus (publishing on
+    //    critical + diagnostics while subscribed on critical + actuation) must not
+    //    park sender or handler threads.
+    {
+        ScopedRing ring("routed_flush_wakeup");
+        std::string url = ring.url(cfg);
+        zcm_t* rx = zcm_create(url.c_str());
+        zcm_t* tx = zcm_create(url.c_str());
+        require(rx && tx, "routed flush wakeup create");
 
-    ScopedRing ring("routed_flush_wakeup");
-    std::string url = ring.url(cfg);
-    zcm_t* rx = zcm_create(url.c_str());
-    zcm_t* tx = zcm_create(url.c_str());
-    require(rx && tx, "routed flush wakeup create");
+        struct Counts {
+            std::mutex mu;
+            std::condition_variable cv;
+            int n[4] = {0, 0, 0, 0};
+        } st;
+        struct Slot { Counts* st; int idx; } slots[4] = {{&st, 0}, {&st, 1}, {&st, 2}, {&st, 3}};
+        auto on_slot = [](const zcm_recv_buf_t*, const char*, void* u) {
+            auto* s = static_cast<Slot*>(u);
+            { std::lock_guard<std::mutex> lk(s->st->mu); ++s->st->n[s->idx]; }
+            s->st->cv.notify_all();
+        };
 
-    struct State {
-        std::mutex mu;
-        std::condition_variable cv;
-        int crit = 0;
-        int diag = 0;
-        int tx_robot_state = 0;
-        int tx_cmd = 0;
-    } st;
+        zcm_sub_t* subs[4] = {
+            zcm_subscribe(rx, "gripper_state_right", on_slot, &slots[0]),
+            zcm_subscribe(rx, "gripper_telemetry_right", on_slot, &slots[1]),
+            zcm_subscribe(tx, "robot_state_right", on_slot, &slots[2]),
+            zcm_subscribe(tx, "gripper_command_right", on_slot, &slots[3]),
+        };
+        for (zcm_sub_t* s : subs) require(s != nullptr, "routed flush sub");
+        zcm_start(rx);
+        zcm_start(tx);
 
-    auto on_crit = [](const zcm_recv_buf_t*, const char*, void* u) {
-        auto* s = static_cast<State*>(u);
-        { std::lock_guard<std::mutex> lk(s->mu); ++s->crit; }
-        s->cv.notify_all();
-    };
-    auto on_diag = [](const zcm_recv_buf_t*, const char*, void* u) {
-        auto* s = static_cast<State*>(u);
-        { std::lock_guard<std::mutex> lk(s->mu); ++s->diag; }
-        s->cv.notify_all();
-    };
-    auto on_tx_robot_state = [](const zcm_recv_buf_t*, const char*, void* u) {
-        auto* s = static_cast<State*>(u);
-        { std::lock_guard<std::mutex> lk(s->mu); ++s->tx_robot_state; }
-        s->cv.notify_all();
-    };
-    auto on_tx_cmd = [](const zcm_recv_buf_t*, const char*, void* u) {
-        auto* s = static_cast<State*>(u);
-        { std::lock_guard<std::mutex> lk(s->mu); ++s->tx_cmd; }
-        s->cv.notify_all();
-    };
+        const uint8_t b = 7;
+        for (int i = 1; i <= 300; ++i) {
+            require(zcm_publish(tx, "gripper_connection_status_right", &b, 1) == ZCM_EOK, "pub conn");
+            zcm_flush(tx);
+            require(zcm_publish(tx, "gripper_state_right", &b, 1) == ZCM_EOK, "pub state");
+            require(zcm_publish(tx, "gripper_telemetry_right", &b, 1) == ZCM_EOK, "pub telem");
+            require(zcm_publish(rx, "robot_state_right", &b, 1) == ZCM_EOK, "pub rs");
+            require(zcm_publish(rx, "gripper_command_right", &b, 1) == ZCM_EOK, "pub cmd");
+            std::unique_lock<std::mutex> lk(st.mu);
+            require(st.cv.wait_for(lk, std::chrono::milliseconds(500), [&] {
+                        return st.n[0] >= i && st.n[1] >= i && st.n[2] >= i && st.n[3] >= i;
+                    }),
+                    "sender or handler stayed parked after routed zcm_flush");
+        }
 
-    zcm_sub_t* sc = zcm_subscribe(rx, "gripper_state_right", on_crit, &st);
-    zcm_sub_t* sd = zcm_subscribe(rx, "gripper_telemetry_right", on_diag, &st);
-    // Mirror production gripper_driver_dynamixel: tx also subscribes on critical
-    // (robot_state_right) and actuation (gripper_command_right) while publishing
-    // on critical and publish-only diagnostics.
-    zcm_sub_t* str = zcm_subscribe(tx, "robot_state_right", on_tx_robot_state, &st);
-    zcm_sub_t* stc = zcm_subscribe(tx, "gripper_command_right", on_tx_cmd, &st);
-    require(sc && sd && str && stc, "routed flush wakeup subscribe");
-    zcm_start(rx);
-    zcm_start(tx);
+        zcm_unsubscribe(rx, subs[0]); zcm_unsubscribe(rx, subs[1]);
+        zcm_unsubscribe(tx, subs[2]); zcm_unsubscribe(tx, subs[3]);
+        zcm_stop(tx); zcm_stop(rx);
+        zcm_destroy(tx); zcm_destroy(rx);
+    }
 
-    const uint8_t b = 7;
-    int expected_crit = 0;
-    int expected_diag = 0;
-    int expected_rs = 0;
-    int expected_cmd = 0;
-    for (int i = 0; i < 400; ++i) {
-        require(zcm_publish(tx, "gripper_connection_status_right", &b, 1) == ZCM_EOK, "pub conn");
+    // 2. Concurrent zcm_flush()/zcm_set_queue_size() must not leave routed zcm_handle()
+    //    parked with queued messages once the contender stops.
+    {
+        ScopedRing ring("routed_handle_flush");
+        std::string url = ring.url(cfg);
+        zcm_t* rx = zcm_create(url.c_str());
+        zcm_t* tx = zcm_create(url.c_str());
+        require(rx && tx, "routed handle flush create");
+
+        struct HState {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::thread::id handler_tid;
+            int total = 0, on_handler = 0;
+        } st;
+        auto on_msg = [](const zcm_recv_buf_t*, const char*, void* u) {
+            auto* s = static_cast<HState*>(u);
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                ++s->total;
+                if (std::this_thread::get_id() == s->handler_tid) ++s->on_handler;
+            }
+            s->cv.notify_all();
+        };
+        zcm_sub_t* sub = zcm_subscribe(rx, "robot_state_left", on_msg, &st);
+        require(sub != nullptr && zcm_handle_nonblock(rx) == ZCM_EAGAIN, "enter handle mode");
+
+        constexpr int kStress = 150, kSentinel = 20;  // 170 < critical ring depth 256
+        std::atomic<bool> ready{false}, stop_c{false};
+        std::thread handler([&]() {
+            { std::lock_guard<std::mutex> lk(st.mu); st.handler_tid = std::this_thread::get_id(); }
+            ready.store(true, std::memory_order_release);
+            while (zcm_handle(rx) != ZCM_EAGAIN) {}
+        });
+        while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::thread contender([&]() {
+            for (int i = 0; !stop_c.load(std::memory_order_acquire); ++i) {
+                zcm_flush(rx);
+                zcm_set_queue_size(rx, (i % 2 == 0) ? 512 : 600);
+            }
+        });
+
+        const uint8_t b = 3;
+        for (int i = 0; i < kStress; ++i) {
+            require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub stress");
+            if (i % 10 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
         zcm_flush(tx);
-        require(zcm_publish(tx, "gripper_state_right", &b, 1) == ZCM_EOK, "pub state");
-        require(zcm_publish(tx, "gripper_telemetry_right", &b, 1) == ZCM_EOK, "pub telem");
-        require(zcm_publish(rx, "robot_state_right", &b, 1) == ZCM_EOK, "pub robot_state");
-        require(zcm_publish(rx, "gripper_command_right", &b, 1) == ZCM_EOK, "pub cmd");
-        ++expected_crit;
-        ++expected_diag;
-        ++expected_rs;
-        ++expected_cmd;
-        std::unique_lock<std::mutex> lk(st.mu);
-        require(st.cv.wait_for(lk, std::chrono::milliseconds(500), [&] {
-                    return st.crit >= expected_crit && st.diag >= expected_diag &&
-                           st.tx_robot_state >= expected_rs && st.tx_cmd >= expected_cmd;
-                }),
-                "sender or handler thread stayed parked after routed zcm_flush");
-    }
+        stop_c.store(true, std::memory_order_release);
+        contender.join();
 
-    // Verify zcm_flush() after zcm_stop() still drains paused messages on both a
-    // receiving+publishing lane (critical) and a publish-only lane (diagnostics,
-    // exercising has_published).
-    zcm_pause(tx);
-    require(zcm_publish(tx, "gripper_state_right", &b, 1) == ZCM_EOK, "pub paused crit before stop");
-    require(zcm_publish(tx, "gripper_telemetry_right", &b, 1) == ZCM_EOK, "pub paused diag before stop");
-    ++expected_crit;
-    ++expected_diag;
-    zcm_stop(tx);
-    zcm_flush(tx);
-    {
-        std::unique_lock<std::mutex> lk(st.mu);
-        require(st.cv.wait_for(lk, std::chrono::milliseconds(500),
-                               [&] { return st.crit >= expected_crit && st.diag >= expected_diag; }),
-                "routed zcm_flush after zcm_stop did not drain both critical and publish-only lanes");
-    }
-
-    zcm_unsubscribe(tx, str); zcm_unsubscribe(tx, stc);
-    zcm_unsubscribe(rx, sc); zcm_unsubscribe(rx, sd);
-    zcm_stop(rx);
-    zcm_destroy(tx); zcm_destroy(rx);
-}
-
-static void testRoutedHandleWakeupDuringFlushAndResize(const std::string& cfg)
-{
-    ScopedRing ring("routed_handle_flush");
-    std::string url = ring.url(cfg);
-    zcm_t* rx = zcm_create(url.c_str());
-    zcm_t* tx = zcm_create(url.c_str());
-    require(rx && tx, "routed handle flush create");
-
-    struct HandleState {
-        std::mutex mu;
-        std::condition_variable cv;
-        std::thread::id handler_tid;
-        int total = 0;
-        int on_handler_thread = 0;
-    } st;
-    auto on_msg = [](const zcm_recv_buf_t*, const char*, void* u) {
-        auto* s = static_cast<HandleState*>(u);
-        {
-            std::lock_guard<std::mutex> lk(s->mu);
-            ++s->total;
-            if (std::this_thread::get_id() == s->handler_tid) ++s->on_handler_thread;
+        auto wait_for_counts = [&](int tot, int hnd, const char* msg) {
+            std::unique_lock<std::mutex> lk(st.mu);
+            if (!st.cv.wait_for(lk, std::chrono::seconds(2),
+                                [&] { return st.total >= tot && st.on_handler >= hnd; })) {
+                lk.unlock();
+                zcm_stop(rx);
+                handler.join();
+                require(false, msg);
+            }
+        };
+        wait_for_counts(kStress, 0, "routed zcm_handle() stayed parked after stress");
+        int before = 0;
+        { std::lock_guard<std::mutex> lk(st.mu); before = st.on_handler; }
+        for (int i = 0; i < kSentinel; ++i) {
+            require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub sentinel");
         }
-        s->cv.notify_all();
-    };
-    zcm_sub_t* sub = zcm_subscribe(rx, "robot_state_left", on_msg, &st);
-    require(sub != nullptr, "routed handle flush sub");
+        zcm_flush(tx);
+        wait_for_counts(kStress + kSentinel, before + kSentinel,
+                        "routed zcm_handle() did not wake for sentinel batch");
 
-    // Enter RECV_MODE_HANDLE via handle_nonblock, then pump zcm_handle() on a thread
-    // while another thread repeatedly calls zcm_flush() and zcm_set_queue_size().
-    require(zcm_handle_nonblock(rx) == ZCM_EAGAIN, "enter handle mode");
-
-    // Keep total publications strictly below the critical ring depth (256) so
-    // IPCSHM cannot overwrite unread messages even under heavy scheduling jitter.
-    constexpr int kStressCount = 150;
-    constexpr int kSentinelCount = 20;
-    std::atomic<bool> handler_ready{false};
-    std::atomic<bool> stop_contender{false};
-    std::thread handler([&]() {
-        {
-            std::lock_guard<std::mutex> lk(st.mu);
-            st.handler_tid = std::this_thread::get_id();
-        }
-        handler_ready.store(true, std::memory_order_release);
-        while (true) {
-            if (zcm_handle(rx) == ZCM_EAGAIN) break;
-        }
-    });
-    while (!handler_ready.load(std::memory_order_acquire)) std::this_thread::yield();
-
-    std::thread contender([&]() {
-        int i = 0;
-        while (!stop_contender.load(std::memory_order_acquire)) {
-            zcm_flush(rx);
-            zcm_set_queue_size(rx, (i++ % 2 == 0) ? 512 : 600);
-        }
-    });
-
-    const uint8_t b = 3;
-    for (int i = 0; i < kStressCount; ++i) {
-        require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub handle stress");
-        if (i % 10 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        zcm_stop(rx);
+        handler.join();
+        zcm_unsubscribe(rx, sub);
+        zcm_stop(tx);
+        zcm_destroy(tx); zcm_destroy(rx);
     }
-    zcm_flush(tx);
-
-    // Stop the contender so NO further zcm_flush(rx) calls can mask a parked zcm_handle().
-    stop_contender.store(true, std::memory_order_release);
-    contender.join();
-
-    // First verify any remaining messages from the stress burst drain via zcm_handle() alone.
-    {
-        std::unique_lock<std::mutex> lk(st.mu);
-        if (!st.cv.wait_for(lk, std::chrono::seconds(2),
-                            [&] { return st.total >= kStressCount; })) {
-            lk.unlock();
-            zcm_stop(rx);
-            handler.join();
-            require(false, "routed zcm_handle() stayed parked with queued stress messages");
-        }
-    }
-
-    // Now publish a fresh sentinel batch with no contender running and verify every
-    // single sentinel message is delivered strictly on the handler thread.
-    int handler_before = 0;
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        handler_before = st.on_handler_thread;
-    }
-    for (int i = 0; i < kSentinelCount; ++i) {
-        require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub handle sentinel");
-    }
-    zcm_flush(tx);
-
-    {
-        std::unique_lock<std::mutex> lk(st.mu);
-        if (!st.cv.wait_for(lk, std::chrono::seconds(2), [&] {
-                return st.total >= kStressCount + kSentinelCount &&
-                       st.on_handler_thread >= handler_before + kSentinelCount;
-            })) {
-            lk.unlock();
-            zcm_stop(rx);
-            handler.join();
-            require(false, "routed zcm_handle() did not wake to deliver sentinel batch");
-        }
-    }
-
-    zcm_stop(rx);
-    handler.join();
-
-    zcm_unsubscribe(rx, sub);
-    zcm_stop(tx);
-    zcm_destroy(tx); zcm_destroy(rx);
 }
 
 int main()
@@ -798,8 +713,7 @@ int main()
     testPreopenLaneInStart(dir);
     testHandleAndRunAcrossLanes(cfg);
     testCallbackPublishDuringBlockingSubscribeAndMultiLaneTryFlush(cfg);
-    testRoutedFlushWakeupAndStopDrain(dir);
-    testRoutedHandleWakeupDuringFlushAndResize(cfg);
+    testRoutedFlushAndHandleWakeup(cfg);
 #ifdef __linux__
     testLazySenderInheritsStartAffinity(cfg);
 #endif

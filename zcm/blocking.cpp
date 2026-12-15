@@ -63,14 +63,7 @@ struct Msg
     Msg(MessageBufferPool& pool, zcm_msg_t* msg)
         : Msg(pool, msg->utime, msg->channel, msg->len, msg->buf) {}
 
-    Msg(Msg&& other) noexcept
-        : msg(other.msg), pool(other.pool), buffer(other.buffer)
-    {
-        other.pool = nullptr;
-        other.buffer = nullptr;
-    }
-
-    ~Msg() { if (pool && buffer) pool->release(unique_ptr<MessageBufferPool::Buffer>(buffer)); }
+    ~Msg() { pool->release(unique_ptr<MessageBufferPool::Buffer>(buffer)); }
 
     zcm_msg_t* get()
     {
@@ -81,8 +74,9 @@ struct Msg
     MessageBufferPool* pool;
     MessageBufferPool::Buffer* buffer;
 
-    // Disable copying and assignment
+    // Disable all copying and moving
     Msg(const Msg& other) = delete;
+    Msg(Msg&& other) = delete;
     Msg& operator=(const Msg& other) = delete;
     Msg& operator=(Msg&& other) = delete;
 };
@@ -218,68 +212,47 @@ struct zcm_blocking
     condition_variable hndlPauseCond;
 
     // Consumer-disable refcounts for flush() and setQueueSize(), orthogonal to
-    // stop-time pushDisabled. Protected by sendStateMutex (send) and
-    // hndlStateMutex (recv).
+    // stop-time pushDisabled. Protected by sendStateMutex / hndlStateMutex.
     size_t sendDisableCount {0};
     size_t recvDisableCount {0};
 
-    void acquireSendDisable()
-    {
-        lock_guard<mutex> lk(sendStateMutex);
-        ++sendDisableCount;
-        sendQueue.disableConsumers();
-    }
+    struct QueueDisableGuard {
+        mutex& stateMutex;
+        condition_variable& pauseCond;
+        size_t& disableCount;
+        ThreadsafeQueue<Msg>& queue;
+        void (*notifyCb)(void*);
+        void* notifyUsr;
 
-    void releaseSendDisable()
-    {
+        QueueDisableGuard(mutex& sm, condition_variable& pc, size_t& dc,
+                          ThreadsafeQueue<Msg>& q,
+                          void (*cb)(void*) = nullptr, void* usr = nullptr)
+            : stateMutex(sm), pauseCond(pc), disableCount(dc), queue(q),
+              notifyCb(cb), notifyUsr(usr)
         {
-            lock_guard<mutex> lk(sendStateMutex);
-            ZCM_ASSERT(sendDisableCount > 0);
-            --sendDisableCount;
-            if (sendDisableCount == 0) sendQueue.enableConsumers();
+            lock_guard<mutex> lk(stateMutex);
+            ++disableCount;
+            queue.disableConsumers();
         }
-        sendPauseCond.notify_all();
-    }
 
-    void acquireRecvDisable()
-    {
-        lock_guard<mutex> lk(hndlStateMutex);
-        ++recvDisableCount;
-        recvQueue.disableConsumers();
-    }
-
-    void releaseRecvDisable()
-    {
-        bool notifyRouted = false;
+        ~QueueDisableGuard()
         {
-            lock_guard<mutex> lk(hndlStateMutex);
-            ZCM_ASSERT(recvDisableCount > 0);
-            --recvDisableCount;
-            if (recvDisableCount == 0) {
-                recvQueue.enableConsumers();
-                notifyRouted = (recvNotifyCb != nullptr &&
-                                recvQueue.isEnabled() &&
-                                recvQueue.hasMessage());
+            bool notify = false;
+            {
+                lock_guard<mutex> lk(stateMutex);
+                ZCM_ASSERT(disableCount > 0);
+                --disableCount;
+                if (disableCount == 0) {
+                    queue.enableConsumers();
+                    notify = notifyCb && queue.isEnabled() && queue.hasMessage();
+                }
             }
+            pauseCond.notify_all();
+            if (notify) notifyCb(notifyUsr);
         }
-        hndlPauseCond.notify_all();
-        if (notifyRouted) recvNotifyCb(recvNotifyUsr);
-    }
 
-    struct SendDisableGuard {
-        zcm_blocking* self;
-        explicit SendDisableGuard(zcm_blocking* s) : self(s) { self->acquireSendDisable(); }
-        ~SendDisableGuard() { self->releaseSendDisable(); }
-        SendDisableGuard(const SendDisableGuard&) = delete;
-        SendDisableGuard& operator=(const SendDisableGuard&) = delete;
-    };
-
-    struct RecvDisableGuard {
-        zcm_blocking* self;
-        explicit RecvDisableGuard(zcm_blocking* s) : self(s) { self->acquireRecvDisable(); }
-        ~RecvDisableGuard() { self->releaseRecvDisable(); }
-        RecvDisableGuard(const RecvDisableGuard&) = delete;
-        RecvDisableGuard& operator=(const RecvDisableGuard&) = delete;
+        QueueDisableGuard(const QueueDisableGuard&) = delete;
+        QueueDisableGuard& operator=(const QueueDisableGuard&) = delete;
     };
 };
 
@@ -633,7 +606,8 @@ int zcm_blocking_t::flush(bool block)
     flushSend();
 
     {
-        RecvDisableGuard disableGuard(this);
+        QueueDisableGuard disableGuard(hndlStateMutex, hndlPauseCond, recvDisableCount,
+                                       recvQueue, recvNotifyCb, recvNotifyUsr);
         unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
         if (block) lk.lock();
@@ -648,7 +622,7 @@ int zcm_blocking_t::flush(bool block)
 
 void zcm_blocking_t::flushSend()
 {
-    SendDisableGuard disableGuard(this);
+    QueueDisableGuard disableGuard(sendStateMutex, sendPauseCond, sendDisableCount, sendQueue);
     unique_lock<mutex> lk(sendOneMutex);
     size_t n = sendQueue.numMessages();
     for (size_t i = 0; i < n; ++i) sendOneMessage(false);
@@ -662,9 +636,8 @@ void zcm_blocking_t::setRecvNotify(void (*cb)(void*), void* usr)
 
 int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
 {
-    if (numMsgs < 2) numMsgs = 2;
     if (sendQueue.getCapacity() != numMsgs) {
-        SendDisableGuard disableGuard(this);
+        QueueDisableGuard disableGuard(sendStateMutex, sendPauseCond, sendDisableCount, sendQueue);
         unique_lock<mutex> lk(sendOneMutex, defer_lock);
 
         if (block) lk.lock();
@@ -674,7 +647,8 @@ int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
     }
 
     if (recvQueue.getCapacity() != numMsgs) {
-        RecvDisableGuard disableGuard(this);
+        QueueDisableGuard disableGuard(hndlStateMutex, hndlPauseCond, recvDisableCount,
+                                       recvQueue, recvNotifyCb, recvNotifyUsr);
         unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
         if (block) lk.lock();
