@@ -16,7 +16,8 @@ class ThreadsafeQueue
 
     std::mutex mut;
     std::condition_variable cond;
-    bool disabled = false;
+    bool pushDisabled = false;
+    bool topDisabled = false;
 
   public:
     ThreadsafeQueue(size_t size) : queue(size) {}
@@ -31,7 +32,9 @@ class ThreadsafeQueue
     void setCapacity(size_t capacity)
     {
         std::unique_lock<std::mutex> lk(mut);
-        return queue.setCapacity(capacity);
+        const bool grew = capacity > queue.getCapacity();
+        queue.setCapacity(capacity);
+        if (grew) cond.notify_all();
     }
 
     bool hasFreeSpace()
@@ -54,12 +57,12 @@ class ThreadsafeQueue
 
     // Wait for hasFreeSpace() and then push the new element
     // Returns true if the value was pushed, otherwise it
-    // was forcibly awoken by forceWakeups()
+    // was forcibly awoken by disablePush()
     template<class... Args>
     bool push(Args&&... args)
     {
         std::unique_lock<std::mutex> lk(mut);
-        cond.wait(lk, [&](){ return disabled || queue.hasFreeSpace(); });
+        cond.wait(lk, [&](){ return pushDisabled || queue.hasFreeSpace(); });
         if (!queue.hasFreeSpace()) return false;
 
         queue.push(std::forward<Args>(args)...);
@@ -81,14 +84,25 @@ class ThreadsafeQueue
     }
 
     // Wait for hasMessage() and then return the top element
-    // Always returns a valid Element* except when is was
-    // forcibly awoken by forceWakeups(). In such a case
-    // nullptr is returned to the user
+    // Always returns a valid Element* except when it was
+    // forcibly awoken by disablePush() or disableConsumers().
+    // In such a case nullptr is returned to the user.
     Element* top()
     {
         std::unique_lock<std::mutex> lk(mut);
-        cond.wait(lk, [&](){ return disabled || queue.hasMessage(); });
-        if (disabled) return nullptr;
+        cond.wait(lk, [&](){ return topDisabled || pushDisabled || queue.hasMessage(); });
+        if (topDisabled || pushDisabled) return nullptr;
+
+        Element& elt = queue.top();
+        return &elt;
+    }
+
+    // Return the top element without blocking, even while disabled,
+    // or nullptr if the queue is currently empty.
+    Element* tryTop()
+    {
+        std::unique_lock<std::mutex> lk(mut);
+        if (!queue.hasMessage()) return nullptr;
 
         Element& elt = queue.top();
         return &elt;
@@ -102,24 +116,38 @@ class ThreadsafeQueue
         cond.notify_all();
     }
 
-    // Forcefully wakes up top() and push(). top() *will not* return a message from
-    // the queue, even if one exists. push() *will* push the message if there is room.
-    void disable()
+    // Stop-time disable: forcibly wakes both push() and top().
+    void disablePush()
     {
         std::unique_lock<std::mutex> lk(mut);
-        disabled = true;
+        pushDisabled = true;
         cond.notify_all();
     }
 
-    void enable()
+    void enablePush()
     {
         std::unique_lock<std::mutex> lk(mut);
-        disabled = false;
+        pushDisabled = false;
+    }
+
+    // Consumer-only disable (flush / resize): wakes top() without cancelling
+    // blocking push() backpressure.
+    void disableConsumers()
+    {
+        std::unique_lock<std::mutex> lk(mut);
+        topDisabled = true;
+        cond.notify_all();
+    }
+
+    void enableConsumers()
+    {
+        std::unique_lock<std::mutex> lk(mut);
+        topDisabled = false;
     }
 
     bool isEnabled()
     {
         std::unique_lock<std::mutex> lk(mut);
-        return !disabled;
+        return !topDisabled && !pushDisabled;
     }
 };

@@ -20,8 +20,10 @@ cdef extern from "zcm/zcm.h":
         ZCM_EMEMORY,
         ZCM_EUNIMPL,
         ZCM_NUM_RETURN_CODES
+    cdef enum zcm_type:
+        ZCM_NONBLOCKING
     ctypedef struct zcm_t:
-        pass
+        zcm_type type
     ctypedef struct zcm_sub_t:
         pass
     ctypedef struct zcm_recv_buf_t:
@@ -127,7 +129,11 @@ cdef class ZCM:
             return
         zcm_destroy(self.zcm)
     def __del__(self):
-        self.stop()
+        if self.zcm == NULL:
+            return
+        # Nonblocking transports have no worker threads to stop.
+        if self.zcm.type != ZCM_NONBLOCKING:
+            self.stop()
         while len(self.subscriptions) > 0:
             self.unsubscribe(self.subscriptions[0]);
     def good(self):

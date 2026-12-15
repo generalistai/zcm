@@ -2,7 +2,7 @@ import unittest
 import os
 import tempfile
 
-from zerocm import CHANNEL_MAXLEN, ZCM, ZCM_EOK
+from zerocm import CHANNEL_MAXLEN, ZCM, zcm_return_codes
 
 
 class Message:
@@ -32,8 +32,8 @@ class ChannelLengthTest(unittest.TestCase):
                     else:
                         sub = zcm.subscribe_raw(channel, handler)
                         result = zcm.publish_raw(channel, b"payload")
-                    self.assertEqual(result, ZCM_EOK)
-                    self.assertEqual(zcm.handleNonblock(), ZCM_EOK)
+                    self.assertEqual(result, zcm_return_codes.ZCM_EOK)
+                    self.assertEqual(zcm.handleNonblock(), zcm_return_codes.ZCM_EOK)
                     self.assertEqual(received, [(channel, b"payload")])
                     zcm.unsubscribe(sub)
 
@@ -65,18 +65,18 @@ class ChannelLengthTest(unittest.TestCase):
 
             if typed:
                 sub = zcm.subscribe(pattern, Message, handler)
-                self.assertEqual(zcm.publish("event", Message()), ZCM_EOK)
+                self.assertEqual(zcm.publish("event", Message()), zcm_return_codes.ZCM_EOK)
             else:
                 sub = zcm.subscribe_raw(pattern, handler)
-                self.assertEqual(zcm.publish_raw("event", b"payload"), ZCM_EOK)
-            self.assertEqual(zcm.handle(), ZCM_EOK)
+                self.assertEqual(zcm.publish_raw("event", b"payload"), zcm_return_codes.ZCM_EOK)
+            self.assertEqual(zcm.handle(), zcm_return_codes.ZCM_EOK)
             self.assertEqual(received, [("event", b"payload")])
             zcm.unsubscribe(sub)
 
             # Keep dispatch running so a stale regex callback would be observable.
             sentinel = zcm.subscribe_raw(".*", lambda name, data, recv_utime: None)
-            self.assertEqual(zcm.publish_raw("event", b"after unsubscribe"), ZCM_EOK)
-            self.assertEqual(zcm.handle(), ZCM_EOK)
+            self.assertEqual(zcm.publish_raw("event", b"after unsubscribe"), zcm_return_codes.ZCM_EOK)
+            self.assertEqual(zcm.handle(), zcm_return_codes.ZCM_EOK)
             self.assertEqual(received, [("event", b"payload")])
             zcm.unsubscribe(sentinel)
             with self.assertRaises(ValueError):
@@ -102,7 +102,6 @@ class ChannelLengthTest(unittest.TestCase):
             zcm = ZCM(url)
             with self.assertRaisesRegex(RuntimeError, "subscription.*Invalid arguments"):
                 zcm.subscribe_raw(pattern, lambda name, data: None)
-
 
     def test_nonblocking_regex_still_has_a_length_limit(self):
         zcm = ZCM("nonblock-inproc")

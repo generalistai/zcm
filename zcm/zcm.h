@@ -29,6 +29,9 @@ extern "C" {
 enum zcm_type {
     ZCM_BLOCKING,
     ZCM_NONBLOCKING
+#ifndef ZCM_EMBEDDED
+    , ZCM_ROUTED
+#endif
 };
 
 #define ZCM_RETURN_CODES \
@@ -113,11 +116,11 @@ void zcm_cleanup(zcm_t* zcm);
 const char* zcm_strerrno(int err);
 
 /* Maximum subscription length in bytes, excluding the terminating NUL.
-   Returns 0 for blocking regular expressions, which have no length limit.
+   Returns 0 for blocking or routed regular expressions, which have no length limit.
    This does not validate regular-expression syntax. */
 int zcm_subscription_channel_limit(const zcm_t* zcm, const char* channel);
 
-/* Subscribe to zcm messages. Blocking transports accept regular expressions
+/* Subscribe to zcm messages. Blocking and routed transports accept regular expressions
    longer than ZCM_CHANNEL_MAXLEN; literal channels and nonblocking subscriptions
    are limited to ZCM_CHANNEL_MAXLEN bytes.
    Returns a subscription object on success, and NULL on failure */

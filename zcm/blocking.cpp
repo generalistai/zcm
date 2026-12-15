@@ -4,6 +4,7 @@
 #include "zcm/transport.h"
 #include "zcm/zcm_coretypes.h"
 #include "zcm/util/threadsafe_queue.hpp"
+#include "zcm/util/message_buffer_pool.hpp"
 #include "zcm/util/topology.hpp"
 
 #include "util/TimeUtil.hpp"
@@ -45,26 +46,25 @@ struct Msg
 {
     zcm_msg_t msg;
 
-    // NOTE: copy the provided data into this object
-    Msg(uint64_t utime, const char* channel, size_t len, const uint8_t* buf)
+    // The lease survives until the queue pops this message, including while a
+    // transport or subscriber is reading it. Its storage is then reusable.
+    Msg(MessageBufferPool& pool, uint64_t utime, const char* channel,
+        size_t len, const uint8_t* buf) : pool(&pool)
     {
+        auto owned = pool.acquire(len);
+        owned->channel.assign(channel);
+        if (len) memcpy(owned->payload.data(), buf, len);
         msg.utime = utime;
-        msg.channel = strdup(channel);
+        msg.channel = owned->channel.c_str();
         msg.len = len;
-        msg.buf = (uint8_t*)malloc(len);
-        memcpy(msg.buf, buf, len);
+        msg.buf = owned->payload.data();
+        buffer = owned.release();
     }
 
-    Msg(zcm_msg_t* msg) : Msg(msg->utime, msg->channel, msg->len, msg->buf) {}
+    Msg(MessageBufferPool& pool, zcm_msg_t* msg)
+        : Msg(pool, msg->utime, msg->channel, msg->len, msg->buf) {}
 
-    ~Msg()
-    {
-        if (msg.channel)
-            free((void*)msg.channel);
-        if (msg.buf)
-            free((void*)msg.buf);
-        memset(&msg, 0, sizeof(msg));
-    }
+    ~Msg() { pool->release(unique_ptr<MessageBufferPool::Buffer>(buffer)); }
 
     zcm_msg_t* get()
     {
@@ -72,6 +72,9 @@ struct Msg
     }
 
   private:
+    MessageBufferPool* pool;
+    MessageBufferPool::Buffer* buffer;
+
     // Disable all copying and moving
     Msg(const Msg& other) = delete;
     Msg(Msg&& other) = delete;
@@ -107,10 +110,12 @@ struct zcm_blocking
     void pause();
     void resume();
 
-    int publish(const string& channel, const uint8_t* data, uint32_t len);
+    int publish(const char* channel, const uint8_t* data, uint32_t len);
     int subscribe(const string& channel, zcm_msg_handler_t cb, void* usr, zcm_sub_t** out, bool block);
     int unsubscribe(zcm_sub_t* sub, bool block);
     int flush(bool block);
+    void flushSend();
+    void setRecvNotify(void (*cb)(void*), void* usr);
 
     int setQueueSize(uint32_t numMsgs, bool block);
     int queryDrops(uint64_t *out_drops);
@@ -139,6 +144,8 @@ struct zcm_blocking
     unordered_map<string, SubList> subs;
     unordered_map<string, SubList> subsRegex;
     size_t mtu;
+    void (*recvNotifyCb)(void*) = nullptr;
+    void* recvNotifyUsr = nullptr;
 
     mutex receivedTopologyMutex;
     zcm::TopologyMap receivedTopologyMap;
@@ -152,6 +159,9 @@ struct zcm_blocking
     mutex subRecvMutex;
 
     static constexpr size_t QUEUE_SIZE = 16;
+    // Pools outlive the queues, whose destructors return outstanding leases.
+    MessageBufferPool sendBuffers;
+    MessageBufferPool recvBuffers;
     ThreadsafeQueue<Msg> sendQueue {QUEUE_SIZE};
     ThreadsafeQueue<Msg> recvQueue {QUEUE_SIZE};
 
@@ -193,6 +203,50 @@ struct zcm_blocking
     bool               paused {false};
     condition_variable sendPauseCond;
     condition_variable hndlPauseCond;
+
+    // Consumer-disable refcounts for flush() and setQueueSize(), orthogonal to
+    // stop-time pushDisabled. Protected by sendStateMutex / hndlStateMutex.
+    size_t sendDisableCount {0};
+    size_t recvDisableCount {0};
+
+    struct QueueDisableGuard {
+        mutex& stateMutex;
+        condition_variable& pauseCond;
+        size_t& disableCount;
+        ThreadsafeQueue<Msg>& queue;
+        void (*notifyCb)(void*);
+        void* notifyUsr;
+
+        QueueDisableGuard(mutex& sm, condition_variable& pc, size_t& dc,
+                          ThreadsafeQueue<Msg>& q,
+                          void (*cb)(void*) = nullptr, void* usr = nullptr)
+            : stateMutex(sm), pauseCond(pc), disableCount(dc), queue(q),
+              notifyCb(cb), notifyUsr(usr)
+        {
+            lock_guard<mutex> lk(stateMutex);
+            ++disableCount;
+            queue.disableConsumers();
+        }
+
+        ~QueueDisableGuard()
+        {
+            bool notify = false;
+            {
+                lock_guard<mutex> lk(stateMutex);
+                ZCM_ASSERT(disableCount > 0);
+                --disableCount;
+                if (disableCount == 0) {
+                    queue.enableConsumers();
+                    notify = notifyCb && queue.isEnabled() && queue.hasMessage();
+                }
+            }
+            pauseCond.notify_all();
+            if (notify) notifyCb(notifyUsr);
+        }
+
+        QueueDisableGuard(const QueueDisableGuard&) = delete;
+        QueueDisableGuard& operator=(const QueueDisableGuard&) = delete;
+    };
 };
 
 zcm_blocking_t::zcm_blocking(zcm_t* z_, zcm_trans_t* zt_)
@@ -239,7 +293,7 @@ void zcm_blocking_t::run()
         unique_lock<mutex> lk2(hndlStateMutex);
         lk1.unlock();
         hndlThreadState = THREAD_STATE_RUNNING;
-        recvQueue.enable();
+        recvQueue.enablePush();
     }
     hndlThreadFunc();
 
@@ -262,7 +316,7 @@ void zcm_blocking_t::start()
     lk1.unlock();
     // Start the hndl thread
     hndlThreadState = THREAD_STATE_RUNNING;
-    recvQueue.enable();
+    recvQueue.enablePush();
     hndlThread = thread{&zcm_blocking::hndlThreadFunc, this};
 }
 
@@ -275,7 +329,7 @@ int zcm_blocking_t::stop(bool block)
         unique_lock<mutex> lk2(hndlStateMutex);
         if (hndlThreadState == THREAD_STATE_RUNNING) {
             hndlThreadState = THREAD_STATE_HALTING;
-            recvQueue.disable();
+            recvQueue.disablePush();
             lk2.unlock();
             hndlPauseCond.notify_all();
             if (block && recvMode == RECV_MODE_SPAWN) {
@@ -287,14 +341,22 @@ int zcm_blocking_t::stop(bool block)
 
     // Shutdown recv thread
     } else if (recvMode == RECV_MODE_HANDLE) {
-        unique_lock<mutex> lk2(recvStateMutex);
-        if (recvThreadState == THREAD_STATE_RUNNING) {
-            recvThreadState = THREAD_STATE_HALTING;
-            recvQueue.disable();
-            lk2.unlock();
+        bool initiatedStop = false;
+        {
+            unique_lock<mutex> lk2(recvStateMutex);
+            if (recvThreadState == THREAD_STATE_RUNNING) {
+                recvThreadState = THREAD_STATE_HALTING;
+                initiatedStop = true;
+            }
+        }
+        if (initiatedStop) {
+            {
+                lock_guard<mutex> lk2(hndlStateMutex);
+                recvQueue.disablePush();
+            }
             if (block) {
                 recvThread.join();
-                lk2.lock();
+                unique_lock<mutex> lk2(recvStateMutex);
                 recvThreadState = THREAD_STATE_STOPPED;
             }
         }
@@ -305,7 +367,7 @@ int zcm_blocking_t::stop(bool block)
         unique_lock<mutex> lk2(sendStateMutex);
         if (sendThreadState == THREAD_STATE_RUNNING) {
             sendThreadState = THREAD_STATE_HALTING;
-            sendQueue.disable();
+            sendQueue.disablePush();
             lk2.unlock();
             sendPauseCond.notify_all();
             if (block) {
@@ -367,11 +429,14 @@ bool zcm_blocking_t::startRecvThread()
     if (recvMode == RECV_MODE_NONE) {
         recvMode = RECV_MODE_HANDLE;
 
+        {
+            unique_lock<mutex> lk2(hndlStateMutex);
+            recvQueue.enablePush();
+        }
         unique_lock<mutex> lk2(recvStateMutex);
         lk1.unlock();
         // Spawn the recv thread
         recvThreadState = THREAD_STATE_RUNNING;
-        recvQueue.enable();
         recvThread = thread{&zcm_blocking::recvThreadFunc, this};
     }
 
@@ -414,22 +479,23 @@ void zcm_blocking_t::resume()
     hndlPauseCond.notify_all();
 }
 
-int zcm_blocking_t::publish(const string& channel, const uint8_t* data, uint32_t len)
+int zcm_blocking_t::publish(const char* channel, const uint8_t* data, uint32_t len)
 {
     // Check the validity of the request
     if (len > mtu) return ZCM_EINVALID;
-    if (channel.size() > ZCM_CHANNEL_MAXLEN) return ZCM_EINVALID;
+    if (strlen(channel) > ZCM_CHANNEL_MAXLEN) return ZCM_EINVALID;
 
     // If needed: spawn the send thread
     {
         unique_lock<mutex> lk(sendStateMutex);
         if (sendThreadState == THREAD_STATE_STOPPED) {
             sendThreadState = THREAD_STATE_RUNNING;
+            sendQueue.enablePush();
             sendThread = thread{&zcm_blocking::sendThreadFunc, this};
         }
     }
 
-    bool success = sendQueue.pushIfRoom(TimeUtil::utime(), channel.c_str(), len, data);
+    bool success = sendQueue.pushIfRoom(sendBuffers, TimeUtil::utime(), channel, len, data);
     if (!success) {
         ZCM_DEBUG("sendQueue has no free space");
         return ZCM_EAGAIN;
@@ -528,79 +594,61 @@ int zcm_blocking_t::unsubscribe(zcm_sub_t* subscription, bool block)
 
 int zcm_blocking_t::flush(bool block)
 {
-    size_t n;
+    // sendOneMutex only guards transport transmission (never user callbacks or
+    // language-binding locks like Python's GIL), so draining sendQueue directly
+    // cannot deadlock and avoids sendThread wakeup livelock in zcm_try_flush().
+    flushSend();
 
     {
-        sendQueue.disable();
-
-        unique_lock<mutex> lk(sendOneMutex, defer_lock);
-
-        if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            sendQueue.enable();
-            sendPauseCond.notify_all();
-            return ZCM_EAGAIN;
-        }
-
-        sendQueue.enable();
-        n = sendQueue.numMessages();
-        for (size_t i = 0; i < n; ++i) sendOneMessage(false);
-    }
-    sendPauseCond.notify_all();
-
-    {
-        recvQueue.disable();
-
+        QueueDisableGuard disableGuard(hndlStateMutex, hndlPauseCond, recvDisableCount,
+                                       recvQueue, recvNotifyCb, recvNotifyUsr);
         unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
         if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            recvQueue.enable();
-            hndlPauseCond.notify_all();
-            return ZCM_EAGAIN;
-        }
+        else if (!lk.try_lock()) return ZCM_EAGAIN;
 
-        recvQueue.enable();
-        n = recvQueue.numMessages();
+        size_t n = recvQueue.numMessages();
         for (size_t i = 0; i < n; ++i) dispatchOneMessage(false);
     }
-    hndlPauseCond.notify_all();
 
     return ZCM_EOK;
+}
+
+void zcm_blocking_t::flushSend()
+{
+    QueueDisableGuard disableGuard(sendStateMutex, sendPauseCond, sendDisableCount, sendQueue);
+    unique_lock<mutex> lk(sendOneMutex);
+    size_t n = sendQueue.numMessages();
+    for (size_t i = 0; i < n; ++i) sendOneMessage(false);
+}
+
+void zcm_blocking_t::setRecvNotify(void (*cb)(void*), void* usr)
+{
+    recvNotifyCb = cb;
+    recvNotifyUsr = usr;
 }
 
 int zcm_blocking_t::setQueueSize(uint32_t numMsgs, bool block)
 {
     if (sendQueue.getCapacity() != numMsgs) {
-
-        sendQueue.disable();
-
+        QueueDisableGuard disableGuard(sendStateMutex, sendPauseCond, sendDisableCount, sendQueue);
         unique_lock<mutex> lk(sendOneMutex, defer_lock);
 
         if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            sendQueue.enable();
-            return ZCM_EAGAIN;
-        }
+        else if (!lk.try_lock()) return ZCM_EAGAIN;
 
         sendQueue.setCapacity(numMsgs);
-        sendQueue.enable();
     }
 
     if (recvQueue.getCapacity() != numMsgs) {
-
-        recvQueue.disable();
-
+        QueueDisableGuard disableGuard(hndlStateMutex, hndlPauseCond, recvDisableCount,
+                                       recvQueue, recvNotifyCb, recvNotifyUsr);
         unique_lock<mutex> lk(dispOneMutex, defer_lock);
 
         if (block) lk.lock();
-        else if (!lk.try_lock()) {
-            recvQueue.enable();
-            return ZCM_EAGAIN;
-        }
+        else if (!lk.try_lock()) return ZCM_EAGAIN;
 
         recvQueue.setCapacity(numMsgs);
-        recvQueue.enable();
     }
 
     return ZCM_EOK;
@@ -638,6 +686,10 @@ void zcm_blocking_t::recvThreadFunc()
     // Name the recv thread
     SET_THREAD_NAME("ZeroCM_receiver");
 
+    // ipcshm also delivers unsubscribed channels. Reuse lookup storage instead
+    // of constructing an owning string for every message on the bus.
+    string channel;
+    channel.reserve(ZCM_CHANNEL_MAXLEN);
     while (true) {
         {
             unique_lock<mutex> lk(recvStateMutex);
@@ -650,7 +702,8 @@ void zcm_blocking_t::recvThreadFunc()
                 unique_lock<mutex> lk(subRecvMutex);
 
                 // Check if message matches a non regex channel
-                auto it = subs.find(msg.channel);
+                channel.assign(msg.channel);
+                auto it = subs.find(channel);
                 if (it == subs.end()) {
                     // Check if message matches a regex channel
                     bool foundRegex = false;
@@ -672,7 +725,8 @@ void zcm_blocking_t::recvThreadFunc()
             // Note: After this returns, you have either successfully pushed a message
             //       into the queue, or the queue was disabled and you will quit out of
             //       this loop when you re-check the running condition
-            recvQueue.push(&msg);
+            recvQueue.push(recvBuffers, &msg);
+            if (recvNotifyCb) recvNotifyCb(recvNotifyUsr);
         }
     }
     unique_lock<mutex> lk(recvStateMutex);
@@ -709,7 +763,7 @@ void zcm_blocking_t::hndlThreadFunc()
         // Shutdown recv thread
         unique_lock<mutex> lk(recvStateMutex);
         recvThreadState = THREAD_STATE_HALTING;
-        recvQueue.disable();
+        recvQueue.disablePush();
         lk.unlock();
         recvThread.join();
     }
@@ -773,7 +827,7 @@ void zcm_blocking_t::dispatchMsg(zcm_msg_t* msg)
 
 bool zcm_blocking_t::dispatchOneMessage(bool returnIfPaused)
 {
-    Msg* m = recvQueue.top();
+    Msg* m = returnIfPaused ? recvQueue.top() : recvQueue.tryTop();
     // If the Queue was forcibly woken-up, recheck the
     // running condition, and then retry.
     if (m == nullptr) return false;
@@ -790,7 +844,7 @@ bool zcm_blocking_t::dispatchOneMessage(bool returnIfPaused)
 
 bool zcm_blocking_t::sendOneMessage(bool returnIfPaused)
 {
-    Msg* m = sendQueue.top();
+    Msg* m = returnIfPaused ? sendQueue.top() : sendQueue.tryTop();
     // If the Queue was forcibly woken-up, recheck the
     // running condition, and then retry.
     if (m == nullptr) return false;
@@ -895,6 +949,16 @@ int zcm_blocking_unsubscribe(zcm_blocking_t* zcm, zcm_sub_t* sub)
 void zcm_blocking_flush(zcm_blocking_t* zcm)
 {
     zcm->flush(true);
+}
+
+void zcm_blocking_flush_send(zcm_blocking_t* zcm)
+{
+    zcm->flushSend();
+}
+
+void zcm_blocking_set_recv_notify(zcm_blocking_t* zcm, void (*cb)(void*), void* usr)
+{
+    zcm->setRecvNotify(cb, usr);
 }
 
 void zcm_blocking_run(zcm_blocking_t* zcm)
