@@ -118,6 +118,17 @@ class UdpReassemblyTest(unittest.TestCase):
             self.send(packet)
         self.assertMessages([("LEFT", self.data)])
 
+    def test_channel_length_boundaries(self):
+        expected = []
+        for size in (31, 32, 33, 71, 72, 73):
+            channel = "a" * size
+            self.send(struct.pack(">II", 0x4C433032, size) + channel.encode() + b"\0small")
+            for packet in reversed(fragments(size, self.data, channel)):
+                self.send(packet)
+            if size <= 72:
+                expected.extend([(channel, b"small"), (channel, self.data)])
+        self.assertMessages(expected)
+
     def test_all_fragment_orders(self):
         for sequence, order in enumerate(itertools.permutations(range(3)), start=1):
             with self.subTest(order=order):

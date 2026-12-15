@@ -134,6 +134,43 @@ static void testLegacyCompatibility()
     zcm_destroy(sub_z); zcm_destroy(pub);
 }
 
+static void testChannelLengths(const std::string& cfg)
+{
+    ScopedRing ring("zcm_routed_channels");
+    zcm::ZCM pub(ring.url(cfg)), sub(ring.url(cfg));
+    require(pub.good() && sub.good(), "open channel length test buses");
+    zcm_t* rx = sub.getUnderlyingZCM();
+    std::vector<std::string> matches, exact;
+    auto collect = [](const zcm_recv_buf_t*, const char* ch, void* user) {
+        static_cast<std::vector<std::string>*>(user)->emplace_back(ch);
+    };
+    const std::string first = "camera_" + std::string(65, 'a');
+    const std::string second = first.substr(0, 71) + "b";
+    const std::string pattern = "(" + first + "|" + second + "|arm_feedback_left)";
+    zcm_sub_t* literal = nullptr;
+    zcm_sub_t* regex = nullptr;
+    require(zcm_subscribe_ex(rx, first.c_str(), collect, &exact, &literal) == ZCM_EOK && literal,
+            "72-byte routed literal");
+    require(zcm_try_subscribe_ex(rx, pattern.c_str(), collect, &matches, &regex) == ZCM_EOK && regex,
+            "long routed regex");
+    zcm_sub_t* failed = literal;
+    require(zcm_try_subscribe_ex(rx, "(", collect, &matches, &failed) == ZCM_EINVALID && !failed,
+            "invalid routed regex must be a permanent failure");
+    require(zcm_subscribe_ex(rx, (first + "x").c_str(), collect, &matches, &failed) == ZCM_EINVALID && !failed,
+            "reject 73-byte routed literal");
+    const uint8_t data = 42;
+    const std::vector<std::string> names{first, second, "arm_feedback_left"};
+    for (const auto& name : names) {
+        require(pub.publish(name, &data, 1) == ZCM_EOK, "publish on routed lane");
+        require(sub.handle() == ZCM_EOK, "dispatch routed message");
+    }
+    require(matches == names && exact == std::vector<std::string>{first}, "full channel names match");
+    require(zcm_unsubscribe(rx, regex) == ZCM_EOK, "unsubscribe long routed regex");
+    require(pub.publish(first, &data, 1) == ZCM_EOK && sub.handle() == ZCM_EOK, "dispatch after removal");
+    require(matches == names && exact.size() == 2, "only literal remains");
+    require(zcm_unsubscribe(rx, literal) == ZCM_EOK, "unsubscribe routed literal");
+}
+
 static void testLazyOpenRoutingAndIsolation(const std::string& cfg)
 {
     ScopedRing ring("zcm_routed_iso");
@@ -706,6 +743,7 @@ int main()
 
     testConfigValidation(dir, cfg);
     testLegacyCompatibility();
+    testChannelLengths(cfg);
     testLazyOpenRoutingAndIsolation(cfg);
     testBarrierFencingAcrossAllLanes(cfg);
     testConcurrentLazyCreateRace(cfg);

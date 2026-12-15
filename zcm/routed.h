@@ -18,6 +18,8 @@ int zcm_routed_publish(zcm_routed_t* zcm, const char* channel,
 
 zcm_sub_t* zcm_routed_subscribe(zcm_routed_t* zcm, const char* channel,
                                 zcm_msg_handler_t cb, void* usr);
+int zcm_routed_subscribe_ex(zcm_routed_t* zcm, const char* channel,
+                            zcm_msg_handler_t cb, void* usr, zcm_sub_t** sub, bool block);
 int zcm_routed_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub);
 
 void zcm_routed_flush(zcm_routed_t* zcm);

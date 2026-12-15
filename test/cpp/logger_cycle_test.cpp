@@ -67,7 +67,9 @@ static void run(const string& prefix, bool all_shards)
             string old_file = candidate.filename;
             vector<string> expected;
             for (size_t shard = 0; shard < 3; ++shard) {
-                string channel = "input" + to_string(shard);
+                // Exercise full-length names with a shared prefix through rotation.
+                string channel = cycle == 1 ? "input" + to_string(shard)
+                                            : string(ZCM_CHANNEL_MAXLEN - 1, 'x') + to_string(shard);
                 receive(candidate, shard, channel, {'d', 'a', 't', 'a'});
                 expected.push_back(channel);
                 receive(candidate, shard, CONTROL_REQUEST_CHANNEL, request(cycle));

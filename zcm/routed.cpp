@@ -550,14 +550,16 @@ struct zcm_routed {
         orphan_subs.resize(keep);
     }
 
-    zcm_sub_t* subscribe(const char* channel, zcm_msg_handler_t cb, void* usr, bool blocking)
+    int subscribe(const char* channel, zcm_msg_handler_t cb, void* usr,
+                  zcm_sub_t** out, bool blocking)
     {
-        if (!channel || !cb) return nullptr;
+        *out = nullptr;
+        if (!channel || !cb) return ZCM_EINVALID;
         std::string ch(channel);
 
         std::unique_lock<std::mutex> lk(lanes_mutex, std::defer_lock);
         if (blocking) lk.lock();
-        else if (!lk.try_lock()) return nullptr;
+        else if (!lk.try_lock()) return ZCM_EAGAIN;
         if (!orphan_subs.empty()) drainOrphansLocked(blocking);
 
         std::unique_ptr<RoutedSub> rsub(new RoutedSub());
@@ -574,7 +576,8 @@ struct zcm_routed {
             rsub->base.regex = 1;
             RoutedSub* raw = rsub.release();
             active_subs.insert(raw);
-            return &raw->base;
+            *out = &raw->base;
+            return ZCM_EOK;
         }
 
         const bool literal = isLiteralChannel(ch) && !isBarrierChannel(channel);
@@ -590,38 +593,26 @@ struct zcm_routed {
             // Open without starting recv threads yet so zcm_subscribe() calls
             // recvmsg_enable() (snapping the ipcshm reader cursor) before reading.
             zcm_t* lz = ensureLaneLocked(idx, false);
-            if (!lz) return nullptr;
+            if (!lz) return ZCM_ECONNECT;
             rsub->bindings.push_back(LaneBinding{rsub.get(), idx, lz, nullptr});
             rsub->subscribed_mask |= (uint64_t(1) << idx);
         }
 
-        if (blocking) {
-            // Release lanes_mutex before calling blocking zcm_subscribe() so an
-            // active callback that lazily publishes to another lane cannot deadlock.
-            lk.unlock();
-            for (LaneBinding& b : rsub->bindings) {
-                zcm_sub_t* sub = zcm_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
-                if (!sub) {
-                    rsub->cancelled.store(true, std::memory_order_release);
-                    tryUnsubscribeBindings(rsub.get(), true);
-                    return nullptr;
+        // A blocking subscription can wait on a callback publishing to a new lane.
+        if (blocking) lk.unlock();
+        auto subscribeLane = blocking ? zcm_subscribe_ex : zcm_try_subscribe_ex;
+        for (LaneBinding& b : rsub->bindings) {
+            int rc = subscribeLane(b.lane_zcm, channel, &onLaneMessage, &b, &b.lane_sub);
+            if (rc != ZCM_EOK) {
+                rsub->cancelled.store(true, std::memory_order_release);
+                const int cleanup = tryUnsubscribeBindings(rsub.get(), blocking);
+                if (!blocking && cleanup == ZCM_EAGAIN) {
+                    orphan_subs.push_back(rsub.release());
                 }
-                b.lane_sub = sub;
-            }
-            lk.lock();
-        } else {
-            for (LaneBinding& b : rsub->bindings) {
-                zcm_sub_t* sub = zcm_try_subscribe(b.lane_zcm, channel, &onLaneMessage, &b);
-                if (!sub) {
-                    rsub->cancelled.store(true, std::memory_order_release);
-                    if (tryUnsubscribeBindings(rsub.get(), false) == ZCM_EAGAIN) {
-                        orphan_subs.push_back(rsub.release());
-                    }
-                    return nullptr;
-                }
-                b.lane_sub = sub;
+                return rc;
             }
         }
+        if (blocking) lk.lock();
 
         for (const LaneBinding& b : rsub->bindings) ensureLaneLocked(b.lane_idx, true);
 
@@ -629,7 +620,8 @@ struct zcm_routed {
         active_subs.insert(raw);
         lk.unlock();
         notifyRecv();
-        return &raw->base;
+        *out = &raw->base;
+        return ZCM_EOK;
     }
 
     int unsubscribe(zcm_sub_t* sub, bool blocking)
@@ -1016,7 +1008,19 @@ int zcm_routed_try_create(zcm_routed_t** zcm, zcm_t* z, zcm_url_t* url, char** o
 
 void zcm_routed_destroy(zcm_routed_t* zcm) { delete zcm; }
 int zcm_routed_publish(zcm_routed_t* zcm, const char* ch, const uint8_t* data, uint32_t len) { return zcm->publish(ch, data, len); }
-zcm_sub_t* zcm_routed_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr) { return zcm->subscribe(ch, cb, usr, true); }
+zcm_sub_t* zcm_routed_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr)
+{
+    zcm_sub_t* sub = nullptr;
+    zcm->subscribe(ch, cb, usr, &sub, true);
+    return sub;
+}
+
+int zcm_routed_subscribe_ex(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb,
+                            void* usr, zcm_sub_t** sub, bool block)
+{
+    return zcm->subscribe(ch, cb, usr, sub, block);
+}
+
 int zcm_routed_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub) { return zcm->unsubscribe(sub, true); }
 void zcm_routed_flush(zcm_routed_t* zcm) { zcm->flush(true); }
 void zcm_routed_run(zcm_routed_t* zcm) { zcm->run(); }
@@ -1029,7 +1033,12 @@ int zcm_routed_handle_nonblock(zcm_routed_t* zcm) { return zcm->handleNonblock()
 void zcm_routed_set_queue_size(zcm_routed_t* zcm, uint32_t n) { zcm->setQueueSize(n, true); }
 int zcm_routed_query_drops(zcm_routed_t* zcm, uint64_t* out) { return zcm->queryDrops(out); }
 int zcm_routed_write_topology(zcm_routed_t* zcm, const char* name) { return zcm->writeTopology(name); }
-zcm_sub_t* zcm_routed_try_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr) { return zcm->subscribe(ch, cb, usr, false); }
+zcm_sub_t* zcm_routed_try_subscribe(zcm_routed_t* zcm, const char* ch, zcm_msg_handler_t cb, void* usr)
+{
+    zcm_sub_t* sub = nullptr;
+    zcm->subscribe(ch, cb, usr, &sub, false);
+    return sub;
+}
 int zcm_routed_try_unsubscribe(zcm_routed_t* zcm, zcm_sub_t* sub) { return zcm->unsubscribe(sub, false); }
 int zcm_routed_try_flush(zcm_routed_t* zcm) { return zcm->flush(false); }
 int zcm_routed_try_stop(zcm_routed_t* zcm) { return zcm->stop(false); }
