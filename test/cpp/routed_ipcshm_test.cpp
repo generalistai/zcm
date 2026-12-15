@@ -563,6 +563,140 @@ static void testCallbackPublishDuringBlockingSubscribeAndMultiLaneTryFlush(const
     zcm_destroy(node); zcm_destroy(peer);
 }
 
+static void testRoutedFlushAndHandleWakeup(const std::string& cfg)
+{
+    // 1. Repeated zcm_flush() on a shared bidirectional routed bus (publishing on
+    //    critical + diagnostics while subscribed on critical + actuation) must not
+    //    park sender or handler threads.
+    {
+        ScopedRing ring("routed_flush_wakeup");
+        std::string url = ring.url(cfg);
+        zcm_t* rx = zcm_create(url.c_str());
+        zcm_t* tx = zcm_create(url.c_str());
+        require(rx && tx, "routed flush wakeup create");
+
+        struct Counts {
+            std::mutex mu;
+            std::condition_variable cv;
+            int n[4] = {0, 0, 0, 0};
+        } st;
+        struct Slot { Counts* st; int idx; } slots[4] = {{&st, 0}, {&st, 1}, {&st, 2}, {&st, 3}};
+        auto on_slot = [](const zcm_recv_buf_t*, const char*, void* u) {
+            auto* s = static_cast<Slot*>(u);
+            { std::lock_guard<std::mutex> lk(s->st->mu); ++s->st->n[s->idx]; }
+            s->st->cv.notify_all();
+        };
+
+        zcm_sub_t* subs[4] = {
+            zcm_subscribe(rx, "gripper_state_right", on_slot, &slots[0]),
+            zcm_subscribe(rx, "gripper_telemetry_right", on_slot, &slots[1]),
+            zcm_subscribe(tx, "robot_state_right", on_slot, &slots[2]),
+            zcm_subscribe(tx, "gripper_command_right", on_slot, &slots[3]),
+        };
+        for (zcm_sub_t* s : subs) require(s != nullptr, "routed flush sub");
+        zcm_start(rx);
+        zcm_start(tx);
+
+        const uint8_t b = 7;
+        for (int i = 1; i <= 300; ++i) {
+            require(zcm_publish(tx, "gripper_connection_status_right", &b, 1) == ZCM_EOK, "pub conn");
+            zcm_flush(tx);
+            require(zcm_publish(tx, "gripper_state_right", &b, 1) == ZCM_EOK, "pub state");
+            require(zcm_publish(tx, "gripper_telemetry_right", &b, 1) == ZCM_EOK, "pub telem");
+            require(zcm_publish(rx, "robot_state_right", &b, 1) == ZCM_EOK, "pub rs");
+            require(zcm_publish(rx, "gripper_command_right", &b, 1) == ZCM_EOK, "pub cmd");
+            std::unique_lock<std::mutex> lk(st.mu);
+            require(st.cv.wait_for(lk, std::chrono::milliseconds(500), [&] {
+                        return st.n[0] >= i && st.n[1] >= i && st.n[2] >= i && st.n[3] >= i;
+                    }),
+                    "sender or handler stayed parked after routed zcm_flush");
+        }
+
+        zcm_unsubscribe(rx, subs[0]); zcm_unsubscribe(rx, subs[1]);
+        zcm_unsubscribe(tx, subs[2]); zcm_unsubscribe(tx, subs[3]);
+        zcm_stop(tx); zcm_stop(rx);
+        zcm_destroy(tx); zcm_destroy(rx);
+    }
+
+    // 2. Concurrent zcm_flush()/zcm_set_queue_size() must not leave routed zcm_handle()
+    //    parked with queued messages once the contender stops.
+    {
+        ScopedRing ring("routed_handle_flush");
+        std::string url = ring.url(cfg);
+        zcm_t* rx = zcm_create(url.c_str());
+        zcm_t* tx = zcm_create(url.c_str());
+        require(rx && tx, "routed handle flush create");
+
+        struct HState {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::thread::id handler_tid;
+            int total = 0, on_handler = 0;
+        } st;
+        auto on_msg = [](const zcm_recv_buf_t*, const char*, void* u) {
+            auto* s = static_cast<HState*>(u);
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                ++s->total;
+                if (std::this_thread::get_id() == s->handler_tid) ++s->on_handler;
+            }
+            s->cv.notify_all();
+        };
+        zcm_sub_t* sub = zcm_subscribe(rx, "robot_state_left", on_msg, &st);
+        require(sub != nullptr && zcm_handle_nonblock(rx) == ZCM_EAGAIN, "enter handle mode");
+
+        constexpr int kStress = 150, kSentinel = 20;  // 170 < critical ring depth 256
+        std::atomic<bool> ready{false}, stop_c{false};
+        std::thread handler([&]() {
+            { std::lock_guard<std::mutex> lk(st.mu); st.handler_tid = std::this_thread::get_id(); }
+            ready.store(true, std::memory_order_release);
+            while (zcm_handle(rx) != ZCM_EAGAIN) {}
+        });
+        while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::thread contender([&]() {
+            for (int i = 0; !stop_c.load(std::memory_order_acquire); ++i) {
+                zcm_flush(rx);
+                zcm_set_queue_size(rx, (i % 2 == 0) ? 512 : 600);
+            }
+        });
+
+        const uint8_t b = 3;
+        for (int i = 0; i < kStress; ++i) {
+            require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub stress");
+            if (i % 10 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        zcm_flush(tx);
+        stop_c.store(true, std::memory_order_release);
+        contender.join();
+
+        auto wait_for_counts = [&](int tot, int hnd, const char* msg) {
+            std::unique_lock<std::mutex> lk(st.mu);
+            if (!st.cv.wait_for(lk, std::chrono::seconds(2),
+                                [&] { return st.total >= tot && st.on_handler >= hnd; })) {
+                lk.unlock();
+                zcm_stop(rx);
+                handler.join();
+                require(false, msg);
+            }
+        };
+        wait_for_counts(kStress, 0, "routed zcm_handle() stayed parked after stress");
+        int before = 0;
+        { std::lock_guard<std::mutex> lk(st.mu); before = st.on_handler; }
+        for (int i = 0; i < kSentinel; ++i) {
+            require(zcm_publish(tx, "robot_state_left", &b, 1) == ZCM_EOK, "pub sentinel");
+        }
+        zcm_flush(tx);
+        wait_for_counts(kStress + kSentinel, before + kSentinel,
+                        "routed zcm_handle() did not wake for sentinel batch");
+
+        zcm_stop(rx);
+        handler.join();
+        zcm_unsubscribe(rx, sub);
+        zcm_stop(tx);
+        zcm_destroy(tx); zcm_destroy(rx);
+    }
+}
+
 int main()
 {
     char tmpl[] = "/tmp/zcm-routed-test-XXXXXX";
@@ -579,6 +713,7 @@ int main()
     testPreopenLaneInStart(dir);
     testHandleAndRunAcrossLanes(cfg);
     testCallbackPublishDuringBlockingSubscribeAndMultiLaneTryFlush(cfg);
+    testRoutedFlushAndHandleWakeup(cfg);
 #ifdef __linux__
     testLazySenderInheritsStartAffinity(cfg);
 #endif
