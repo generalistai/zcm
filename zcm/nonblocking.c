@@ -84,6 +84,7 @@ int zcm_nonblocking_publish(zcm_nonblocking_t* z, const char* channel,
 {
     zcm_msg_t msg;
 
+    if (!channel || strlen(channel) > ZCM_CHANNEL_MAXLEN) return ZCM_EINVALID;
     msg.channel = channel;
     msg.len = len;
     /* Casting away constness okay because msg isn't used past end of function */

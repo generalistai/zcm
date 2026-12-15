@@ -33,6 +33,25 @@ class SubscriptionStatusTest : public CxxTest::TestSuite
     }
 
   public:
+    void testCustomNonblockingTransportHonorsPublishLimit()
+    {
+        zcm_trans_methods_t methods = {};
+        methods.sendmsg = [](zcm_trans_t*, zcm_msg_t) -> int { return ZCM_EOK; };
+        methods.destroy = [](zcm_trans_t*) {};
+        zcm_trans_t trans = {};
+        trans.trans_type = ZCM_NONBLOCKING;
+        trans.vtbl = &methods;
+        zcm_t* z = zcm_create_from_trans(&trans);
+        TS_ASSERT(z);
+        if (!z) return;
+        const uint8_t data = 42;
+        std::string channel(ZCM_CHANNEL_MAXLEN, 'a');
+        TS_ASSERT_EQUALS(zcm_publish(z, channel.c_str(), &data, 1), ZCM_EOK);
+        channel += 'x';
+        TS_ASSERT_EQUALS(zcm_publish(z, channel.c_str(), &data, 1), ZCM_EINVALID);
+        zcm_destroy(z);
+    }
+
     void testStatusDistinguishesContentionAndPermanentFailure()
     {
         zcm_trans_methods_t methods = {};
